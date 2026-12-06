@@ -114,6 +114,36 @@ test('a command that is not a test run passes by untouched', async ($, on) => {
   await ui.unmount()
 })
 
+test('a refused Bash call leaves no speculative run or pane open', async ($, on) => {
+  let opened = false
+  on('session.cwd', () => ({ value: '/repo/web' }))
+  on('ui.open', () => { opened = true; return { value: { isPlaced: true } } })
+  on('classic.PreToolUse', () => ({ deny: 'A hook rewrote this input after review' }))
+  await $.tool.call({ tool: 'Bash', command: 'npx tsc; npx vitest run', tool_use_id: 'refused' })
+
+  const ui = await $.ui.mount({ ...pane(120), surface: 'desktop' })
+  expect(opened).toBe(false)
+  expect((await ui.find({ type: 'Text', text: /^No runs yet/ }))?.text).toContain('pytest')
+  await ui.unmount()
+})
+
+test('a before-execution error envelope is never committed as a finished run', async ($, on) => {
+  let saved = false
+  on('session.cwd', () => ({ value: '/repo/web' }))
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('store.set', () => { saved = true; return { value: undefined } })
+  on('tool.call', () => ({ result: { message: 'A hook rewrote this input after review' }, isError: true }))
+  await $.tool.call({ tool: 'Bash', command: 'npx tsc; npx vitest run', tool_use_id: 'refused' })
+
+  const ui = await $.ui.mount({ ...pane(120), surface: 'desktop' })
+  expect(saved).toBe(false)
+  expect((await ui.find({ type: 'Text', text: /^No runs yet/ }))?.text).toContain('pytest')
+  await ui.unmount()
+})
+
 test('failing tests can be ticked, and the ticked ones sent to a new session', async ($, on) => {
   engine(on, JEST_OUTPUT)
   const sent: { text: string; mode?: string }[] = []
@@ -240,5 +270,36 @@ test('with nothing running and nothing just failed, the band stays empty', async
 
   expect(await ui.find({ type: 'Button', key: 'band-open' })).toBe(undefined)
   await ui.unmount()
+})
+
+test('a buffered background command shows the pipe and an elapsed-time estimate in the band and pane', async ($, on) => {
+  let now = 1_000_000
+  const lines: (string | undefined)[] = []
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: now }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', (_, event) => { lines.push(event.text); return { value: undefined } })
+  on('store.set', () => ({ value: undefined }))
+  on('tool.call', (_, event) => {
+    if (event.tool === 'Bash' && event.command.endsWith('| tail -20')) {
+      now += 10_000
+      return { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bg', backgroundOutputPath: '/tmp/bg' } }
+    }
+    now += 40_000
+    return { result: { stdout: '5 passed in 40.00s', stderr: '', interrupted: false } }
+  })
+  await $.tool.call({ tool: 'Bash', command: 'pytest -q -rfE -p no:cacheprovider tests', tool_use_id: 'prior' })
+  await $.tool.call({ tool: 'Bash', command: 'pytest -q tests 2>&1 | tail -20', tool_use_id: 'buffered', run_in_background: true })
+  expect(lines.at(-1)).toContain('Output held by | tail -20')
+  expect(lines.at(-1)).toContain('~25%')
+
+  const above = await $.ui.mount({ ...band, surface: 'desktop' })
+  expect((await above.find({ type: 'Text', text: /~25%/ }))?.text).toContain('~25%')
+  expect((await above.find({ type: 'Text', text: /held by \| tail -20/ }))?.text).toContain('Counts arrive')
+  await above.press({ key: 'band-open' })
+  const main = await $.ui.mount({ ...pane(120), surface: 'desktop' })
+  expect((await main.find({ type: 'Text', text: /held by \| tail -20/ }))?.text).toContain('Counts arrive')
+  await main.unmount()
+  await above.unmount()
 })
 

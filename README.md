@@ -8,6 +8,15 @@ and `xcodebuild test`. If the output goes to a file (`> log`, `| tee log`, or a
 background task), the pane follows that file as it grows. Otherwise it reads
 the output when the command ends.
 
+When a pipe such as `| tail -20` holds back test output, the monitor names the
+pipe and waits for counts. It can show a `~` elapsed-time estimate from an
+earlier completed run of the same test selection.
+
+Redirects can use shell variables assigned earlier in the command. If the
+monitor can't resolve the redirect, it looks for counts in the shell's own
+capture. A completed run with a missing or empty log and no captured test
+result shows **Output not found**.
+
 The pane shows:
 
 - a ring and a bar for how far the run has got
@@ -31,7 +40,7 @@ action buttons work on the ticked tests, or on all of them when none is ticked:
 - **Copy** puts the list on the clipboard.
 
 
-## Install
+## Install in Claude Code
 
 At the prompt of a Claude Code terminal session:
 
@@ -50,6 +59,36 @@ In the Claude desktop app, where `/plugin` does not run: click **+** next to the
 prompt box, then **Plugins**, **Add marketplace** with `devsoftx/test-monitor`,
 then **Add plugin**. A mod installed from a terminal at the user scope also loads
 in the desktop app's Code tab.
+
+## Install in Codex
+
+For local Codex Desktop or CLI on macOS, install **Node.js 24.12 or later** and make
+sure `node` is on the Codex process's PATH. From a checkout of this repository:
+
+```bash
+codex plugin marketplace add .
+codex plugin add test-monitor@test-monitor
+```
+
+Start a new Codex chat. Review and trust the Test Monitor hooks in **Settings →
+Hooks** on desktop or `/hooks` in the CLI. Codex then detects supported test
+commands automatically.
+
+Use the **test-monitor** skill to list runs, follow a log, or open the dashboard.
+From the checkout you can also run the following and open the complete
+loopback URL it prints, including its access token.
+
+```bash
+node codex/main.ts dashboard
+```
+
+The dashboard shows workspace history, live counts for redirected or
+`tee` output, and failure details. Commands that write only to stdout or stderr
+show their results when Codex delivers the command output. Use **Copy fix prompt**
+to paste into the current chat or **Fix in new chat** to open a draft in Codex
+Desktop. History is stored locally and separately from Claude Code. The
+dashboard refreshes every two seconds while open and the server shuts down after
+15 minutes without dashboard activity.
 
 ## Runners it reads
 
@@ -104,6 +143,7 @@ hold a run's life and the fix prompts. Its state contract is `types/index.d.ts`.
 claude plugin validate .   # reads the manifest, the marketplace file and the module, and type-checks it
 claude plugin test .       # runs the tests in hooks/*.test.ts(x)
 claude --plugin-dir .      # a session with the mod loaded from this folder
+npm --prefix codex test    # runs the Codex adapter tests
 ```
 
 ## License

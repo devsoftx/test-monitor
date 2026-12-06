@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test Monitor</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script type="module" src="/dashboard.js"></script>
+</head>
+<body>
+  <main>
+    <header class="toolbar">
+      <h1>Test Monitor</h1>
+      <div class="actions">
+        <button id="open-follow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 12 7-12 7z"/></svg>Follow log</button>
+        <button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6m2-11v5h-5"/></svg>Refresh</button>
+      </div>
+    </header>
+    <p id="status" role="status" hidden></p>
+    <section class="panel live" aria-labelledby="live-heading">
+      <div class="live-run">
+        <h2 id="live-heading">Live execution</h2>
+        <div id="live-command"><p class="muted">Waiting for a test run.</p></div>
+      </div>
+      <dl class="counts">
+        <div><dt>Passed</dt><dd id="passed" class="passed">0</dd></div>
+        <div><dt>Failed</dt><dd id="failed" class="failed">0</dd></div>
+        <div><dt>Skipped</dt><dd id="skipped" class="skipped">0</dd></div>
+      </dl>
+      <div class="chart" id="live-chart"></div>
+    </section>
+    <div class="columns">
+      <section class="panel runs" aria-labelledby="runs-heading">
+        <h2 id="runs-heading">Runs</h2>
+        <div class="filters">
+          <label>Status
+            <select id="filter-status">
+              <option value="">All statuses</option>
+              <option value="running">Running</option>
+              <option value="passed">Passed</option>
+              <option value="failed">Failed</option>
+              <option value="interrupted">Interrupted</option>
+              <option value="incomplete">Incomplete</option>
+            </select>
+          </label>
+          <label>Workspace <select id="filter-workspace"><option value="">All workspaces</option></select></label>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Command</th><th scope="col">Workspace</th><th scope="col">Status</th><th scope="col">Tests</th></tr></thead>
+            <tbody id="runs"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel detail" aria-labelledby="detail-heading">
+        <h2 id="detail-heading">Run details</h2>
+        <div id="detail"><p class="muted">Choose a run to see its results.</p></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="follow-dialog">
+    <form id="follow-form">
+      <h2>Follow log</h2>
+      <label for="log-path">Log path</label>
+      <input id="log-path" name="path" required maxlength="4096" autocomplete="off" spellcheck="false" placeholder="/path/to/test.log">
+      <p id="follow-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" id="cancel-follow">Cancel</button>
+        <button class="primary" type="submit">Follow log</button>
+      </div>
+    </form>
+  </dialog>
+  <template id="fix-actions">
+    <div class="actions">
+      <button data-action="copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="6" width="12" height="15" rx="2"/><path d="M16 6V3H4v14h4"/></svg>Copy fix prompt</button>
+      <button class="primary" data-action="new"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-10 10m8 0v8H3V5h8"/></svg>Fix in new chat</button>
+    </div>
+  </template>
+</body>
+</html>

@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import './shared-loader.ts'
+
+const { addLog, observeRuns } = await import('./monitor.ts')
+const { openStore } = await import('./store.ts')
+const entry = fileURLToPath(new URL('./main.ts', import.meta.url))
+
+function fixture(t: TestContext) {
+  const cwd = mkdtempSync(join(tmpdir(), 'test-monitor-codex-'))
+  const data = join(cwd, 'data')
+  const store = openStore(data)
+  t.after(() => { store.close(); rmSync(cwd, { recursive: true, force: true }) })
+  function hook(event: string, command = 'pytest -q', more: Record<string, unknown> = {}) {
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', entry, 'hook'], {
+      input: JSON.stringify({
+        hook_event_name: event, tool_name: 'Bash', tool_use_id: 'call_1', session_id: 'chat_1', turn_id: 'turn_1',
+        cwd, tool_input: { command }, ...more,
+      }),
+      encoding: 'utf8',
+      env: { ...process.env, TEST_MONITOR_DATA_DIR: data },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, '', 'monitoring hooks do not inject context or approval decisions')
+  }
+  return { cwd, store, hook }
+}
+
+test('ignores non-test commands and records a passing Codex hook result', t => {
+  const { hook, store } = fixture(t)
+  hook('PreToolUse', 'cat pytest.log')
+  hook('PreToolUse', 'grep -n -E "test|pytest|lint" AGENTS.md | head -80; ls')
+  assert.deepEqual(store.list(), [])
+  hook('PreToolUse')
+  assert.equal(store.list()[0]?.outcome, 'running')
+  hook('PostToolUse', 'pytest -q', { tool_response: 'tests/test_math.py .. [100%]\n2 passed in 0.04s' })
+  const [run] = store.list()
+  assert.equal(run?.outcome, 'passed')
+  assert.equal(run?.counts.passed, 2)
+})
+
+test('buffered commands share the suite duration across pytest display flags', t => {
+  const { hook, store } = fixture(t)
+  const seed = 'python -m pytest -q -rfE -p no:cacheprovider tests'
+  hook('PreToolUse', seed)
+  hook('PostToolUse', seed, { tool_response: '1 passed in 0.02s' })
+  hook('PreToolUse', 'pytest tests 2>&1 | tail -20', { tool_use_id: 'call_2' })
+  const running = store.list().find(run => run.outcome === 'running')
+  assert.equal(running?.bufferedBy, '| tail -20')
+  assert.ok((running?.expectedDurationMs ?? 0) > 0)
+  assert.equal(running?.path, undefined)
+})
+
+test('missing output stays incomplete, while a command error is failed', t => {
+  const { hook, store } = fixture(t)
+  hook('PostToolUse', 'pytest -q', { tool_response: 'Wall time: 0.02 seconds\nProcess exited with code 0\nOutput:\n' })
+  hook('PostToolUse', 'npm test', { tool_use_id: 'call_2', tool_response: { stdout: 'missing package', exit_code: 1 } })
+  const runs = store.list()
+  assert.equal(runs.find(run => run.command === 'pytest -q')?.outcome, 'incomplete')
+  assert.equal(runs.find(run => run.command === 'npm test')?.outcome, 'failed')
+})
+
+test('redirects expand assignments, with a neutral result when neither output source reports counts', t => {
+  const { cwd, hook, store } = fixture(t)
+  const command = 'LOG="test results.log"; pytest > "$LOG"'
+  hook('PreToolUse', command)
+  assert.equal(store.list()[0]?.path, join(cwd, 'test results.log'))
+  hook('PostToolUse', command, { tool_response: { exit_code: 1, stdout: '' } })
+  assert.equal(store.list()[0]?.outcome, 'incomplete')
+  assert.equal(store.list()[0]?.outputMissing, true)
+  const fallback = 'pytest | tee "${OUT:-x.log}"'
+  hook('PostToolUse', fallback, { tool_use_id: 'call_2', tool_response: '1 passed in 0.02s' })
+  const recovered = store.list().find(run => run.command === fallback)
+  assert.equal(recovered?.outcome, 'passed')
+  assert.equal(recovered?.logUnavailable, true)
+  assert.equal(recovered?.path, undefined)
+})
+
+test('watches new appended output and reconciles a later polling turn', async t => {
+  const { cwd, hook, store } = fixture(t)
+  const log = join(cwd, 'run.log')
+  writeFileSync(log, '90 passed in 4.00s\n')
+  const command = 'pytest -q >> run.log'
+  hook('PreToolUse', command)
+  const observe = observeRuns(store)
+  assert.equal((await observe())[0]?.counts.passed, 0)
+  appendFileSync(log, 'tests/test_math.py ..F [75%]\n')
+  const [live] = await observe()
+  assert.equal(live?.outcome, 'running')
+  assert.equal(live?.counts.failed, 1)
+  appendFileSync(log, 'FAILED tests/test_math.py::test_sum - expected 4\n1 failed, 3 passed in 0.21s\n')
+  hook('PostToolUse', command, { turn_id: 'later_poll', tool_response: '' })
+  const [final] = await observe()
+  assert.equal(final?.turnId, 'turn_1')
+  assert.equal(final?.outcome, 'failed')
+  assert.equal(final?.counts.passed, 3)
+  assert.equal(final?.failures[0]?.name, 'tests/test_math.py::test_sum')
+})
+
+test('tee append keeps the run open until its final result arrives', async t => {
+  const { cwd, hook, store } = fixture(t)
+  const log = join(cwd, 'run.log')
+  writeFileSync(log, '90 passed in 4.00s\n')
+  const command = 'pytest -q | tee -a run.log'
+  hook('PreToolUse', command)
+  appendFileSync(log, '2 passed in 0.02s\n')
+  hook('PostToolUse', command, { tool_response: { output: '2 passed in 0.02s', session_id: 123 } })
+  assert.equal((await observeRuns(store)())[0]?.outcome, 'running')
+  hook('PostToolUse', command, { tool_response: '2 passed in 0.02s' })
+  assert.equal(store.list()[0]?.counts.passed, 2)
+  assert.equal(store.list()[0]?.outcome, 'passed')
+})
+
+test('an interruption only stops the matching chat and turn', t => {
+  const { hook, store } = fixture(t)
+  hook('PreToolUse')
+  hook('PreToolUse', 'pytest -q', { session_id: 'chat_2' })
+  hook('Interrupt')
+  hook('PostToolUse', 'pytest -q', { session_id: 'chat_2', tool_response: '1 passed in 0.02s' })
+  assert.deepEqual(Object.fromEntries(store.list().map(run => [run.sessionId, run.outcome])), { chat_1: 'interrupted', chat_2: 'passed' })
+})
+
+test('workspaces with identical commands have separate history', t => {
+  const { cwd, hook, store } = fixture(t)
+  const second = join(cwd, 'other')
+  mkdirSync(second)
+  hook('PostToolUse', 'pytest -q', { tool_response: '24 passed in 0.02s' })
+  hook('PreToolUse', 'pytest -q', { cwd: second, tool_use_id: 'call_2' })
+  assert.equal(store.list(second).length, 1)
+  assert.equal(store.list(second)[0]?.expectedTotal, undefined)
+  assert.equal(store.list(cwd)[0]?.counts.passed, 24)
+})
+
+test('manual following records a named log and its final summary', async t => {
+  const { cwd, store } = fixture(t)
+  assert.throws(() => addLog(store, cwd), /regular log file/)
+  const log = join(cwd, 'manual.log')
+  writeFileSync(log, '=================== test session starts ===================\n')
+  addLog(store, log, cwd)
+  const observe = observeRuns(store)
+  assert.equal((await observe())[0]?.outcome, 'running')
+  appendFileSync(log, '================== 1 passed in 0.02s =====================\n')
+  assert.equal((await observe())[0]?.outcome, 'passed')
+  assert.equal(store.list()[0]?.counts.passed, 1)
+})

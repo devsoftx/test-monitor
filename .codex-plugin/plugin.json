@@ -1,0 +1,16 @@
+{
+  "name": "test-monitor",
+  "version": "1.0.0",
+  "description": "Automatically detect test commands and inspect live log progress and test failures locally.",
+  "author": { "name": "devsoftx", "url": "https://github.com/devsoftx" },
+  "license": "MIT",
+  "homepage": "https://github.com/devsoftx/test-monitor",
+  "repository": "https://github.com/devsoftx/test-monitor",
+  "hooks": "./codex/hooks.json",
+  "skills": "./codex/skills/",
+  "interface": {
+    "displayName": "Test Monitor",
+    "shortDescription": "Watch test runs and inspect failures",
+    "category": "Developer Tools"
+  }
+}

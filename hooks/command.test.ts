@@ -55,6 +55,49 @@ test('reading, searching or naming a test log is no run', async () => {
   }
 })
 
+test('only unquoted shell operators can separate a test command', async () => {
+  for (const command of [
+    'grep -n -i -E "test|pytest|lint|ruff" AGENTS.md | head -80; ls',
+    'grep "a|pytest" AGENTS.md',
+    'echo "== pytest"',
+    'git commit -m "fix pytest | jest"',
+    'echo one\\|pytest\\|two',
+    "echo 'one; pytest\nvitest'",
+    'echo "$(printf "%s" "x|pytest|y")"',
+    'echo `printf "%s" "x|pytest|y"`',
+  ]) expect(findTestCommand(command, '/repo')).toBe(undefined)
+  const run = findTestCommand('cd "suite | integration" && pytest > "test | progress.log"', '/repo')
+  expect(run?.path).toBe('/repo/suite | integration/test | progress.log')
+  expect(findTestCommand('cd x && pytest > log', '/repo')?.path).toBe('/repo/x/log')
+})
+
+test('reducing pipes identify their stage without treating a file descriptor as a log', async () => {
+  for (const pipe of ['tail -60', 'head -20', 'sort', 'wc -l', 'grep -ic failed', 'uniq']) {
+    const run = findTestCommand(`pytest -q 2>&1 | ${pipe}; echo done`, '/repo')
+    expect(run?.bufferedBy).toBe(`| ${pipe}`)
+    expect(run?.path).toBe(undefined)
+  }
+  expect(findTestCommand('pytest 2>&1 | tail -f', '/repo')?.bufferedBy).toBe(undefined)
+  expect(findTestCommand('pytest 2>&1 | tee "live | test.log" | tail -20', '/repo')?.path).toBe('/repo/live | test.log')
+  expect(findTestCommand('pytest 2>&1 | tail -20 | tee log', '/repo')?.bufferedBy).toBe('| tail -20')
+  expect(findTestCommand('pytest 2>&1 >log', '/repo')?.path).toBe('/repo/log')
+})
+
+test('redirections and tee resolve earlier literal assignments only', async () => {
+  const command = 'L=/private/tmp/scratchpad/e2e.log; npm run build > $L 2>&1 && npx playwright test >> $L 2>&1; echo "exit=$?" >> $L'
+  const run = findTestCommand(command, '/repo/compass-desktop')
+  expect(run?.path).toBe('/private/tmp/scratchpad/e2e.log')
+  expect(run?.isAppend).toBe(true)
+  expect(findTestCommand('export LOG=out.txt; pytest > "$LOG"', '/repo')?.path).toBe('/repo/out.txt')
+  expect(findTestCommand('export LOG="a b.log"; pytest | tee -a "${LOG}"', '/repo')?.path).toBe('/repo/a b.log')
+  expect(findTestCommand("LOG='first.log'; LOG=other.log echo hi; pytest > $LOG", '/repo')?.path).toBe('/repo/first.log')
+  for (const command of ['pytest > ${OUT:-x.log}', 'pytest > $(mktemp)', 'pytest > logs/*.txt', 'pytest | tee "$UNKNOWN"']) {
+    const run = findTestCommand(command, '/repo')
+    expect(run?.path).toBe(undefined)
+    expect(run?.logUnavailable).toBe(true)
+  }
+})
+
 test('paths fold like a shell folds them', async () => {
   expect(resolvePath('/repo/a', '../b/./c.log')).toBe('/repo/b/c.log')
   expect(resolvePath('/repo', '~/x.log', '/Users/me')).toBe('/Users/me/x.log')

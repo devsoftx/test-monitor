@@ -2,6 +2,8 @@ import type { Color, EngineInterface } from 'claude-code'
 
 import type { Filter, Run } from '../types'
 import { COLORS, eta, span } from './charts'
+import { findTestCommand, suiteKey } from './command'
+import type { TestCommand } from './command'
 import { stopwatch } from './format'
 import type { IconKind } from './icons'
 import { describe, fmt, parseLog, sum } from './parse'
@@ -13,6 +15,7 @@ const MAX_SAMPLES = 240
 // After this long with no new output a run says so; if it had counted every
 // test by then, it is over: a background command sends no word when it ends.
 export const QUIET_MS = 120_000
+export const MISSING_LOG_MS = 5 * 60_000
 // fs.read takes 4 MiB at most; a longer log is read as its first and last halves.
 const WHOLE = 4 * 1024 * 1024
 const HALF = 2 * 1024 * 1024
@@ -89,40 +92,83 @@ export function thin<T>(samples: T[], max = MAX_SAMPLES): T[] {
   return [...samples.slice(0, half).filter((_, i) => i % 2 === 0), ...samples.slice(half)]
 }
 
-export async function readLog($: EngineInterface, path: string, size: number): Promise<string> {
+export async function readLog(
+  $: { fs: { read(path: string, range: { offset: number; length: number }): Promise<string> } },
+  path: string,
+  size: number,
+): Promise<string> {
   if (size <= WHOLE) return $.fs.read(path, { offset: 0, length: Math.max(size, 1) })
   const head = await $.fs.read(path, { offset: 0, length: HALF })
   const tail = await $.fs.read(path, { offset: size - HALF, length: HALF })
   return `${head}\n${tail.slice(tail.indexOf('\n') + 1)}`
 }
 
-/** Reads a followed log again if it changed. */
-export async function follow($: EngineInterface, run: Run, now: number): Promise<Run> {
-  if (!run.path) return run
-  const stat = await $.fs.stat(run.path).catch(() => undefined)
-  if (!stat || stat.kind !== 'file') return { ...run, checkedAt: now }
+export function hasTestOutput(parsed: Parsed): boolean {
+  return sum(parsed.counts) > 0 || parsed.failures.length > 0 || (parsed.isDone && parsed.summary !== undefined)
+}
+
+export function finishMissing(run: Run, now: number): Run {
+  return {
+    ...run, isLive: false, isDone: true, isFailed: false, isInterrupted: false, outputMissing: true,
+    fraction: undefined, checkedAt: now, endedAt: now, summary: 'Output not found',
+  }
+}
+
+export function missingLogExpired(run: Run, now: number): boolean {
+  const grace = Math.max(run.bufferedBy ? 30 * 60_000 : MISSING_LOG_MS, (run.expectedDurationMs ?? 0) * 2)
+  return !run.isLive && Boolean(run.path || run.isBackground || run.logUnavailable) &&
+    now - Math.max(run.startedAt, run.lastOutputAt) >= grace
+}
+
+/** Reads a followed log again if it changed, or takes a final reading when the task ends. */
+export async function follow($: EngineInterface, run: Run, now: number, taskEnded = false, taskInterrupted = false): Promise<Run> {
+  const unavailable = async (): Promise<Run> => {
+    const fallback = run.backgroundOutputPath
+    if (fallback && fallback !== run.path) {
+      const result = await follow($, { ...run, path: fallback, logUnavailable: true }, now, true, taskInterrupted)
+      if (!result.outputMissing) return result
+    }
+    return finishMissing(run, now)
+  }
+  const stat = run.path ? await $.fs.stat(run.path).catch(() => undefined) : undefined
+  if (!run.path || !stat || stat.kind !== 'file' || stat.size === 0) {
+    return taskEnded || missingLogExpired(run, now) ? unavailable() : { ...run, checkedAt: now }
+  }
   const isRestart = stat.size < run.size
-  if (!isRestart && stat.size === run.size && run.size > 0) {
+  if (!taskEnded && !isRestart && stat.size === run.size) {
+    if (!sum(run.counts) && !run.failures.length && !run.summary && missingLogExpired(run, now)) return unavailable()
     const isQuietEnd = !run.isLive && now - run.lastOutputAt > QUIET_MS && (run.fraction ?? 0) >= 1
-    return isQuietEnd ? { ...run, isDone: true, endedAt: now, checkedAt: now } : sampled({ ...run, checkedAt: now }, now)
+    if (isQuietEnd) return { ...run, isDone: true, endedAt: now, checkedAt: now }
+    return sampled({ ...run, checkedAt: now }, now)
   }
   const base = isRestart
     ? newRun(run.id, run.label, now, { ...source(run), command: run.command, path: run.path, isLive: run.isLive })
     : run
-  const text = await readLog($, run.path, stat.size)
-  return absorb(base, parseLog(text, run.command), now, stat.size, stat.mtimeMs)
+  const text = await readLog($, run.path, stat.size).catch(() => '')
+  const parsed = parseLog(text, run.command, run.framework)
+  if (!hasTestOutput(parsed) && (taskEnded || parsed.isDone || missingLogExpired(run, now))) {
+    return unavailable()
+  }
+  if (!text.trim()) return { ...run, checkedAt: now }
+  const next = absorb(base, parsed, now, stat.size, stat.mtimeMs)
+  if (!taskEnded) return next
+  return {
+    ...next, isDone: true, isLive: false, endedAt: now,
+    isInterrupted: next.isInterrupted || taskInterrupted,
+  }
 }
 
 /** Who ran a run and where: kept when its log starts over. */
 export function source(r: Run): Partial<Run> {
   const out: Partial<Run> = {}
-  for (const key of ['agentLabel', 'agentType', 'agentId', 'project', 'branch', 'cwd', 'isBackground'] as const) {
+  for (const key of ['agentLabel', 'agentType', 'agentId', 'project', 'branch', 'cwd', 'isBackground', 'backgroundTaskId', 'backgroundOutputPath', 'logUnavailable', 'commandKey', 'expectedTotal', 'expectedDurationMs', 'bufferedBy'] as const) {
     if (r[key] !== undefined) Object.assign(out, { [key]: r[key] })
   }
   return out
 }
 
 export function headline(r: Run): string {
+  if (r.outputMissing) return `${r.frameworkLabel} · Output not found`
   const parts = [r.frameworkLabel]
   if (r.fraction !== undefined && !r.isDone) parts.push(`${Math.floor(r.fraction * 100)}%`)
   const bad = r.counts.failed + r.counts.errored
@@ -143,7 +189,7 @@ export function failureReport(r: Run, max = 30): string {
 
 export type Status = {
   word: string
-  key: 'running' | 'passed' | 'failed' | 'interrupted' | 'quiet'
+  key: 'running' | 'passed' | 'failed' | 'interrupted' | 'quiet' | 'missing'
   color: Color
   hex: string
   glyph: string
@@ -151,12 +197,15 @@ export type Status = {
 }
 
 export function statusOf(r: Run, now: number): Status {
+  if (r.outputMissing) {
+    return { word: 'Output not found', key: 'missing', color: 'warning', hex: COLORS.errored, glyph: '◌', icon: 'quiet' }
+  }
   if (r.isInterrupted) {
     return { word: 'Interrupted', key: 'interrupted', color: 'warning', hex: COLORS.errored, glyph: '■', icon: 'interrupted' }
   }
   if (!r.isDone) {
-    if (r.path && !r.isLive && now - r.lastOutputAt > QUIET_MS) {
-      const word = `Quiet for ${span(now - r.lastOutputAt)}`
+    if (hasQuietLog(r, now)) {
+      const word = sum(r.counts) ? 'No new output' : 'No output yet'
       return { word, key: 'quiet', color: 'warning', hex: COLORS.errored, glyph: '◌', icon: 'quiet' }
     }
     return { word: 'Running', key: 'running', color: 'suggestion', hex: COLORS.running, glyph: '●', icon: 'running' }
@@ -174,7 +223,8 @@ export function compactRun(r: Run): Run {
 export function isRun(v: unknown): v is Run {
   if (!v || typeof v !== 'object') return false
   const r = v as Partial<Run>
-  return typeof r.id === 'string' && typeof r.startedAt === 'number' && typeof r.counts === 'object' && Array.isArray(r.failures)
+  return typeof r.id === 'string' && typeof r.startedAt === 'number' && typeof r.counts === 'object' &&
+    Array.isArray(r.failures) && typeof r.isFailed === 'boolean'
 }
 
 export const WINDOW_MS: Record<Filter['window'], number> = { session: Infinity, day: 24 * 3600_000, week: 7 * 24 * 3600_000 }
@@ -214,16 +264,38 @@ export function meter(fraction: number, cells = 10): string {
 
 /**
  * How far a run is, and whether that is a guess. Before a runner prints its
- * own progress (pytest -q prints its first percent after 72 tests), the guess
- * is the tests done against what the same command counted last time.
+ * own progress, use observed counts against the previous total, or elapsed
+ * time against the previous duration when counts are missing.
  */
-export function progressOf(r: Run): { fraction?: number; isEstimate: boolean } {
+export function progressOf(r: Run, now = r.checkedAt): { fraction?: number; isEstimate: boolean } {
   const done = sum(r.counts)
   if (r.isDone) return r.fraction === undefined ? { isEstimate: false } : { fraction: r.fraction, isEstimate: false }
-  if (r.fraction !== undefined) return { fraction: r.fraction, isEstimate: false }
-  if (r.total) return { fraction: Math.min(1, done / r.total), isEstimate: false }
-  if (r.expectedTotal) return { fraction: Math.min(0.99, done / r.expectedTotal), isEstimate: true }
+  if (r.fraction !== undefined && r.fraction > 0) return { fraction: r.fraction, isEstimate: false }
+  if (done > 0 && r.total) return { fraction: Math.min(1, done / r.total), isEstimate: false }
+  if (done > 0 && r.expectedTotal) return { fraction: Math.min(0.99, done / r.expectedTotal), isEstimate: true }
+  if (r.expectedDurationMs) {
+    return { fraction: Math.min(0.99, Math.max(0, now - r.startedAt) / r.expectedDurationMs), isEstimate: true }
+  }
   return { isEstimate: false }
+}
+
+function hasQuietLog(r: Run, now: number): boolean {
+  return Boolean(r.path && !r.isLive && now - r.lastOutputAt > QUIET_MS)
+}
+
+export function outputNotice(r: Run, now: number): string | undefined {
+  if (r.logUnavailable && !r.outputMissing) return 'Redirected log could not be found'
+  if (r.isDone) return undefined
+  if (r.bufferedBy) return `Output held by ${r.bufferedBy} · Counts arrive when the command ends`
+  if (hasQuietLog(r, now)) return sum(r.counts) ? 'No new output' : 'No output yet'
+}
+
+export function remainingOf(r: Run, now: number): number | undefined {
+  if (r.isDone) return undefined
+  const measured = eta(r.samples)
+  if (measured !== undefined) return measured
+  const remaining = (r.expectedDurationMs ?? 0) - durationOf(r, now)
+  return remaining > 0 ? remaining : undefined
 }
 
 /**
@@ -239,13 +311,18 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
   const bad = r.counts.failed + r.counts.errored
   const parts = [r.frameworkLabel]
   if (!r.isDone) {
-    const { fraction, isEstimate } = progressOf(r)
-    parts.push(fraction === undefined ? `${fmt(done)} tests` : `${meter(fraction)} ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`)
+    const { fraction, isEstimate } = progressOf(r, now)
+    const notice = outputNotice(r, now)
+    if (fraction !== undefined) parts.push(`${meter(fraction)} ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`)
+    else if (!notice) parts.push(`${fmt(done)} tests`)
+    if (notice) parts.push(notice)
     if (bad) parts.push(`✕ ${fmt(bad)}`)
     parts.push(`⏱ ${stopwatch(now - r.startedAt)}`)
-    const left = eta(r.samples)
+    const left = remainingOf(r, now)
     if (left !== undefined) parts.push(`~${span(left)} left`)
     if (running.length > 1) parts.push(`+${running.length - 1} running`)
+  } else if (r.outputMissing) {
+    parts.push('Output not found')
   } else if (r.isInterrupted) {
     parts.push(r.fraction !== undefined && r.fraction < 1 ? `■ stopped at ${Math.floor(r.fraction * 100)}%` : '■ stopped')
     if (bad) parts.push(`✕ ${fmt(bad)}`)
@@ -254,6 +331,7 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
     if (bad) parts.push(`✕ ${fmt(bad)} failed`)
     if (r.counts.skipped) parts.push(`↷ ${fmt(r.counts.skipped)} skipped`)
     parts.push(`⏱ ${r.duration ?? stopwatch(durationOf(r, now))}`)
+    if (r.logUnavailable) parts.push('Redirected log could not be found')
   }
   return parts.join(' · ')
 }
@@ -261,8 +339,29 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
 /** What the last finished, whole run of a command counted: the next run's expected total. */
 export function expectedTotal(runs: readonly Run[], key: string): number | undefined {
   const last = runs
-    .filter(r => r.commandKey === key && r.isDone && !r.isInterrupted)
+    .filter(r => r.commandKey === key && isWhole(r))
     .sort((a, b) => b.startedAt - a.startedAt)[0]
   const n = last ? (last.total ?? sum(last.counts)) : 0
   return n > 0 ? n : undefined
+}
+
+function isWhole(run: Run): boolean {
+  return run.isDone && !run.outputMissing && !run.isInterrupted && (run.exitCode ?? 0) <= 128 &&
+    typeof run.isFailed === 'boolean' && sum(run.counts) > 0
+}
+
+export function expectedDuration(runs: readonly Run[], command: TestCommand): number | undefined {
+  const suite = suiteKey(command)
+  const candidates = runs.filter(r => isWhole(r) && r.endedAt !== undefined && r.endedAt > r.startedAt)
+    .sort((a, b) => b.startedAt - a.startedAt)
+  const last = candidates.find(r => r.commandKey === command.key) ?? (suite
+    ? candidates.find(r => {
+        if (!r.cwd) return false
+        const prefix = `${r.cwd}|`
+        const segment = r.commandKey?.startsWith(prefix) ? r.commandKey.slice(prefix.length)
+          : r.command ? findTestCommand(r.command, r.cwd)?.segment : undefined
+        return segment && suiteKey({ dir: r.cwd, segment }) === suite
+      })
+    : undefined)
+  return last?.endedAt === undefined ? undefined : last.endedAt - last.startedAt
 }

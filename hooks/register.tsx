@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { BuiltinToolResults, Color, EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Filter, Page, Run } from '../types'
-import { bar, blocks, COLORS, donut, eta, liveLines, rates, ring, runBars, span, sparkline, throughput } from './charts'
+import { bar, blocks, COLORS, donut, liveLines, rates, ring, runBars, span, sparkline, throughput } from './charts'
 import type { LivePoint } from './charts'
 import { findTestCommand, shorten } from './command'
 import { copyText, failingNow, failingOf, herePrompt, newSessionPrompt } from './fix'
@@ -16,9 +16,14 @@ import {
   compactRun,
   durationOf,
   failureReport,
+  finishMissing,
   follow,
+  hasTestOutput,
+  expectedDuration,
   expectedTotal,
+  outputNotice,
   progressOf,
+  remainingOf,
   statusLine,
   inWindow,
   isRun,
@@ -92,18 +97,22 @@ async function recall($: EngineInterface): Promise<void> {
 }
 
 /** Saves the runs, and says so when one ends. */
-async function commit($: EngineInterface, before: readonly Run[], after: Run[]): Promise<void> {
-  await update($, runs, () => after)
-  for (const r of after) {
-    const was = before.find(b => b.id === r.id)
-    if (!r.isDone || was?.isDone || !was) continue
+async function commit($: EngineInterface, change: (list: Run[]) => Run[]): Promise<void> {
+  let ended: Run[] = []
+  let after: Run[] = []
+  await update($, runs, list => {
+    after = change(list)
+    ended = after.filter(r => r.isDone && list.some(was => was.id === r.id && !was.isDone))
+    return after
+  })
+  for (const r of ended) {
     await remember($, r)
     const who = r.agentLabel && r.agentLabel !== 'Claude' ? `${r.agentLabel}: ` : ''
-    const mark = r.isInterrupted ? '■' : r.isFailed ? '✕' : '✓'
+    const mark = r.outputMissing ? '◌' : r.isInterrupted ? '■' : r.isFailed ? '✕' : '✓'
     const text = `${mark} ${who}${r.frameworkLabel}, ${r.isInterrupted ? 'stopped: ' : ''}${r.summary ?? describe(r.counts)}`
     $.ui.toast(text)
     if ((r.endedAt ?? 0) - r.startedAt >= NOTIFY_AFTER_MS) {
-      void $.ui.notify(text, { title: r.isFailed ? 'Agent tests failed' : 'Agent tests passed' }).catch(() => undefined)
+      void $.ui.notify(text, { title: r.outputMissing ? 'Agent test output not found' : r.isFailed ? 'Agent tests failed' : 'Agent tests passed' }).catch(() => undefined)
     }
   }
   $.ui.status(statusLine(after, Math.max(0, ...after.map(r => r.checkedAt))))
@@ -120,13 +129,19 @@ async function askForSession($: EngineInterface, items: Failing[]): Promise<void
 }
 
 async function upsert($: EngineInterface, run: Run): Promise<void> {
-  const list = await read($, runs)
-  await commit($, list, [run, ...list.filter(r => r.id !== run.id)].slice(0, MAX_RUNS))
+  await commit($, list => [run, ...list.filter(r => r.id !== run.id)].slice(0, MAX_RUNS))
 }
 
 async function patch($: EngineInterface, id: string, change: (r: Run) => Run): Promise<void> {
-  const list = await read($, runs)
-  await commit($, list, list.map(r => (r.id === id ? change(r) : r)))
+  await commit($, list => list.map(r => (r.id === id && !r.isDone ? change(r) : r)))
+}
+
+async function backgroundEnded($: EngineInterface, id: string, status: string, toolUseId?: string): Promise<void> {
+  if (!['completed', 'failed', 'killed'].includes(status)) return
+  const run = (await read($, runs)).find(r => r.backgroundTaskId === id && (!toolUseId || r.id === toolUseId))
+  if (!run || run.isDone) return
+  const finished = await follow($, run, await $.clock.now(), true, status === 'killed')
+  await patch($, run.id, () => finished)
 }
 
 /** Which agent ran a command, and in which repository and branch. */
@@ -172,9 +187,15 @@ export const register: Register = on => {
         const at = await $.clock.now()
         const list = await read($, runs)
         if (list.some(r => !r.isDone)) {
-          const after: Run[] = []
-          for (const r of list) after.push(r.isDone ? r : r.path ? await follow($, r, at) : { ...r, checkedAt: at })
-          await commit($, list, after)
+          const checked = new Map<string, { before: Run; after: Run }>()
+          for (const r of list) {
+            if (!r.isDone) checked.set(r.id, { before: r, after: await follow($, r, at) })
+          }
+          await commit($, latest => latest.map(r => {
+            const result = checked.get(r.id)
+            return result && !r.isDone && result.before.checkedAt === r.checkedAt && result.before.isLive === r.isLive &&
+              result.before.path === r.path && result.before.backgroundTaskId === r.backgroundTaskId ? result.after : r
+          }))
           await update($, clock, () => at)
           lastClock = at
         } else if (at - lastClock >= 30_000) {
@@ -197,8 +218,24 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Any test command an agent runs becomes a run here, whatever its runner.
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  // Match Claude's task notification to a stored Bash task. Read its captured
+  // path from the tool result, never from the notification text.
+  on('session.append', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      const text = e.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+      const notification = /<task-notification>([\s\S]*?)<\/task-notification>/.exec(text)?.[1]
+      if (notification) {
+        const id = /<task-id>([^<>\s]+)<\/task-id>/.exec(notification)?.[1]
+        const tool = /<tool-use-id>([^<>\s]+)<\/tool-use-id>/.exec(notification)?.[1]
+        const status = /<status>([^<>\s]+)<\/status>/.exec(notification)?.[1]
+        if (id && status) await backgroundEnded($, id, status, tool).catch(() => undefined)
+      }
+    }
+    return next(e)
+  })
+
+  // The engine has accepted the final input and is about to execute it.
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (e.tool !== 'Bash') return next(e)
     const cwd = await $.session.cwd().catch(() => '/')
     const home = await $.env.get('HOME').catch(() => undefined)
@@ -207,50 +244,67 @@ export const register: Register = on => {
 
     const start = await $.clock.now()
     const id = e.tool_use_id ?? `bash:${start}`
-    const expected = expectedTotal([...(await read($, runs)), ...(await read($, history))], found.key)
+    const earlier = [...(await read($, runs)), ...(await read($, history))]
+    const expected = expectedTotal(earlier, found.key)
+    const duration = expectedDuration(earlier, found)
     const who = await sourceOf($, e.agentId, found.dir).catch(() => ({ agentLabel: 'Claude' }))
+    const framework = parseLog('', found.segment)
     await upsert(
       $,
       newRun(id, shorten(e.description ?? e.command), start, {
         ...who,
         command: e.command,
         commandKey: found.key,
+        framework: framework.framework,
+        frameworkLabel: framework.label,
+        language: framework.language,
         ...(expected ? { expectedTotal: expected } : {}),
+        ...(duration ? { expectedDurationMs: duration } : {}),
+        ...(found.bufferedBy ? { bufferedBy: found.bufferedBy } : {}),
         isLive: true,
         ...(e.run_in_background ? { isBackground: true } : {}),
         ...(found.path ? { path: found.path } : {}),
+        ...(found.logUnavailable ? { logUnavailable: true } : {}),
       }),
     )
     void $.ui.open({ id: PANE, title: TITLE })
 
-    const ran = await next(e)
+    const drop = () => commit($, list => list.filter(r => r.id !== id))
+    const ran = await next(e).catch(async error => { await drop(); throw error })
     const end = await $.clock.now()
     const result = ran.result as Bash | undefined
-    if (!result) {
-      const list = await read($, runs)
-      await commit($, list, list.filter(r => r.id !== id))
+    if (!result || typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
+      await drop()
       return ran
     }
     const bgPath = result.backgroundOutputPath
     if (result.backgroundTaskId || bgPath) {
-      // It goes on in the background: follow its file until the runner says it is done.
-      await patch($, id, r => ({ ...r, isLive: false, isBackground: true, ...(r.path || !bgPath ? {} : { path: bgPath }) }))
+      await patch($, id, r => ({
+        ...r, checkedAt: end, isLive: false, isBackground: true,
+        backgroundTaskId: result.backgroundTaskId, backgroundOutputPath: bgPath, path: r.path ?? bgPath,
+      }))
       return ran
     }
-    const full = found.path ?? result.rawOutputPath ?? result.persistedOutputPath
-    let text = `${result.stdout}\n${result.stderr}`
-    if (full) {
+    let parsed = parseLog(`${result.stdout}\n${result.stderr}`, found.segment)
+    let failedLog = found.logUnavailable === true
+    for (const full of new Set([found.path, result.rawOutputPath, result.persistedOutputPath])) {
+      if (!full) continue
       const stat = await $.fs.stat(full).catch(() => undefined)
-      if (stat?.kind === 'file') text = await readLog($, full, stat.size)
+      const text = stat?.kind === 'file' && stat.size > 0 ? await readLog($, full, stat.size).catch(() => '') : ''
+      if (text.trim()) {
+        const fromFile = parseLog(text, found.segment)
+        if (hasTestOutput(fromFile)) { parsed = fromFile; break }
+      }
+      if (full === found.path) failedLog = true
     }
-    const parsed = parseLog(text, e.command)
-    await patch($, id, r => ({
+    await patch($, id, r => (found.path || failedLog) && !hasTestOutput(parsed) ? finishMissing(r, end) : ({
       ...absorb(r, parsed, end, r.size, end),
       isLive: false,
       isDone: true,
       endedAt: end,
-      isInterrupted: result.interrupted || parsed.isInterrupted,
-      isFailed: parsed.isFailed || result.interrupted,
+      isInterrupted: result.interrupted === true || parsed.isInterrupted,
+      isFailed: parsed.isFailed || result.interrupted === true,
+      ...(failedLog ? { logUnavailable: true } : {}),
     }))
     return ran
   })
@@ -258,8 +312,7 @@ export const register: Register = on => {
   on('command.run', { command: 'test-monitor' }, async ($, e) => {
     const arg = e.args.trim()
     if (arg === 'clear' || arg === 'clear all') {
-      const list = await read($, runs)
-      await commit($, list, list.filter(r => !r.isDone))
+      await commit($, list => list.filter(r => !r.isDone))
       await update($, active, () => '')
       if (arg === 'clear all') {
         for (const key of await $.store.keys().catch(() => [] as string[])) {
@@ -300,8 +353,9 @@ export const register: Register = on => {
     const st = statusOf(r, now)
     const done = sum(r.counts)
     const bad = r.counts.failed + r.counts.errored
-    const { fraction, isEstimate } = progressOf(r)
-    const left = r.isDone ? undefined : eta(r.samples)
+    const { fraction, isEstimate } = progressOf(r, now)
+    const left = remainingOf(r, now)
+    const notice = outputNotice(r, now)
     const timing = r.isDone
       ? `ended ${ago(now - (r.endedAt ?? r.checkedAt))}`
       : [stopwatch(now - r.startedAt), left === undefined ? '' : `~${span(left)} left`].filter(Boolean).join(' · ')
@@ -342,11 +396,12 @@ export const register: Register = on => {
           )}
           <Button key="band-hide" label="Hide" onPress={() => update($, bandHidden, () => r.id)} />
         </Box>
+        {notice && <Text dimColor>{notice}</Text>}
         {!r.isDone && (
           <Progress
             label={`${r.frameworkLabel} run`}
             {...(fraction === undefined ? {} : { value: fraction, max: 1 })}
-            valueText={fraction === undefined ? `${fmt(done)} tests so far` : `${Math.floor(fraction * 100)}%`}
+            valueText={fraction === undefined ? notice ?? `${fmt(done)} tests so far` : `${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`}
             color={bad ? 'error' : 'suggestion'}
           />
         )}
@@ -379,7 +434,7 @@ export const register: Register = on => {
     )
     const pill = (r: Run) => {
       const st = statusOf(r, now)
-      const short = st.key === 'quiet' ? 'Quiet' : st.word
+      const short = st.word
       return Svg ? (
         <Box backgroundColor={st.color} paddingX="sm">
           <Text size="footnote" weight="semibold" color="inverseText">
@@ -519,12 +574,16 @@ export const register: Register = on => {
       const done = sum(r.counts)
       const bad = r.counts.failed + r.counts.errored
       const elapsed = r.isDone ? (r.duration ?? span(durationOf(r, now))) : stopwatch(durationOf(r, now))
-      const left = r.isDone ? undefined : eta(r.samples)
+      const left = remainingOf(r, now)
       const speed = r.isDone ? undefined : throughput(r.samples)
-      const fill = r.isDone ? 1 : r.total ? Math.min(1, done / r.total) : r.fraction
-      const center = fill !== undefined ? `${Math.floor(fill * 100)}%` : fmt(done)
-      const ringCaption = fill !== undefined ? (r.total ? `${fmt(done)} of ${fmt(r.total)}` : `${fmt(done)} tests`) : 'tests so far'
+      const progress = progressOf(r, now)
+      const notice = outputNotice(r, now)
+      const fill = r.isDone && !r.outputMissing ? 1 : progress.fraction
+      const percent = fill === undefined ? '' : `${progress.isEstimate ? '~' : ''}${Math.floor(fill * 100)}%`
+      const center = percent || (r.outputMissing || (notice && !done) ? '–' : fmt(done))
+      const ringCaption = progress.isEstimate ? 'estimated' : r.total ? `${fmt(done)} of ${fmt(r.total)}` : 'tests so far'
       const detail = [
+        notice,
         r.isDone ? (r.summary ?? describe(r.counts)) : left !== undefined ? `about ${span(left)} left` : 'running',
         speed !== undefined && speed > 0 ? `${speed >= 10 ? Math.round(speed) : speed.toFixed(1)} tests/s` : '',
       ]
@@ -590,27 +649,27 @@ export const register: Register = on => {
                   center,
                   caption: ringCaption,
                   centerColor: st.hex,
-                  ...(r.total === undefined ? {} : { total: r.total }),
-                  ...(r.isDone ? { fraction: 1 } : r.fraction === undefined ? {} : { fraction: r.fraction }),
+                  ...(r.total === undefined || progress.isEstimate ? {} : { total: r.total }),
+                  ...(fill === undefined ? {} : { fraction: fill }),
                 }),
                 `${center}: ${describe(r.counts)}`,
               )}
               <Box flexDirection="column" gap="xs" flexGrow={1} minWidth={0}>
                 <Text size="title" weight="bold" tabular>
-                  {r.total ? `${fmt(done)} / ${fmt(r.total)}` : `${fmt(done)} tests`}
+                  {r.outputMissing ? 'Counts unavailable' : notice && !done ? 'Waiting for counts' : r.total ? `${fmt(done)} / ${fmt(r.total)}` : `${fmt(done)} tests`}
                 </Text>
                 <Text dimColor>{detail}</Text>
                 <Progress
                   label={`${r.frameworkLabel} run`}
                   {...(fill === undefined ? {} : { value: fill, max: 1 })}
-                  valueText={fill === undefined ? `${fmt(done)} so far` : `${Math.floor(fill * 100)}%`}
+                  valueText={percent || notice || `${fmt(done)} so far`}
                   color={bad ? 'error' : r.isDone ? 'success' : 'suggestion'}
                 />
               </Box>
             </Box>
           ) : (
             <Box flexDirection="column">
-              <Text color={st.color}>{`${bar(r.counts, fill ?? (done ? 1 : 0))} ${fill === undefined ? '' : `${Math.floor(fill * 100)}%`}`}</Text>
+              <Text color={st.color}>{`${bar(r.counts, fill ?? (done ? 1 : 0))} ${percent}`}</Text>
               <Text dimColor>{detail}</Text>
             </Box>
           )}
@@ -660,7 +719,8 @@ export const register: Register = on => {
     const words = WINDOW_WORDS[f.window]
     const shown = pool.filter(r => matches(r, f, now))
     const forAgent = pool.filter(r => !f.agent || (r.agentLabel ?? 'Claude') === f.agent)
-    const finished = forAgent.filter(r => r.isDone)
+    const finished = forAgent.filter(r => r.isDone && !r.outputMissing)
+    const missing = forAgent.filter(r => r.outputMissing).length
     const failedRuns = finished.filter(r => r.isFailed).length
     const runningRuns = forAgent.filter(r => !r.isDone).length
     const tests = forAgent.reduce((n, r) => n + sum(r.counts), 0)
@@ -686,13 +746,16 @@ export const register: Register = on => {
         : [{ at: x.at, passed: x.passed, failed: x.failed, skipped: x.skipped }],
     )
     const liveDone = live ? sum(live.counts) : 0
-    const liveLeft = live && !live.isDone ? eta(live.samples) : undefined
+    const liveLeft = live ? remainingOf(live, now) : undefined
     const liveSpeed = live && !live.isDone ? throughput(live.samples) : undefined
+    const liveProgress = live ? progressOf(live, now) : undefined
+    const liveNotice = live ? outputNotice(live, now) : undefined
     const liveDetail = live
       ? live.isDone
         ? [live.summary ?? describe(live.counts), live.duration ?? span(durationOf(live, now))].join(' · ')
         : [
-            live.fraction === undefined ? '' : `${Math.floor(live.fraction * 100)}%`,
+            liveNotice,
+            liveProgress?.fraction === undefined ? '' : `${liveProgress.isEstimate ? '~' : ''}${Math.floor(liveProgress.fraction * 100)}%`,
             liveLeft === undefined ? '' : `about ${span(liveLeft)} left`,
             liveSpeed !== undefined && liveSpeed > 0 ? `${liveSpeed >= 10 ? Math.round(liveSpeed) : liveSpeed.toFixed(1)} tests/s` : '',
           ]
@@ -716,7 +779,8 @@ export const register: Register = on => {
     const row = (r: Run) => {
       const st = statusOf(r, now)
       const bad = r.counts.failed + r.counts.errored
-      const pct = !r.isDone && r.fraction !== undefined ? ` · ${Math.floor(r.fraction * 100)}%` : ''
+      const progress = progressOf(r, now)
+      const pct = !r.isDone && progress.fraction !== undefined ? ` · ${progress.isEstimate ? '~' : ''}${Math.floor(progress.fraction * 100)}%` : ''
       const tags = [r.isBackground ? 'background' : '', UI_RUNNERS.has(r.framework) ? 'UI' : ''].filter(Boolean)
       const where = r.project ? (r.branch ? `${r.project} · ${r.branch}` : r.project) : ''
       const border: Color = st.key === 'failed' || st.key === 'interrupted' ? 'error' : st.key === 'running' ? 'suggestion' : 'subtle'
@@ -789,6 +853,7 @@ export const register: Register = on => {
                       { value: finished.length - failedRuns, color: COLORS.passed },
                       { value: failedRuns, color: COLORS.failed },
                       { value: runningRuns, color: COLORS.running },
+                      { value: missing, color: COLORS.errored },
                     ],
                     fmt(forAgent.length),
                     words.caption,
@@ -852,7 +917,7 @@ export const register: Register = on => {
                   </Box>
                   <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap">
                     <Text size="title" weight="bold" tabular>
-                      {live.total ? `${fmt(liveDone)} / ${fmt(live.total)}` : `${fmt(liveDone)} tests`}
+                      {live.outputMissing ? 'Counts unavailable' : liveNotice && !liveDone ? 'Waiting for counts' : live.total ? `${fmt(liveDone)} / ${fmt(live.total)}` : `${fmt(liveDone)} tests`}
                     </Text>
                     <Text size="footnote" dimColor>
                       {liveDetail}
@@ -924,8 +989,7 @@ export const register: Register = on => {
                 key="clear-runs"
                 label="Clear finished"
                 onPress={async () => {
-                  const all = await read($, runs)
-                  await commit($, all, all.filter(x => !x.isDone))
+                  await commit($, all => all.filter(x => !x.isDone))
                 }}
               />
             )}

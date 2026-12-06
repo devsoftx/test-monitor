@@ -6,17 +6,13 @@
  * prints is never one, whatever its arguments name.
  */
 
-const READERS = new Set([
-  'cat', 'tail', 'head', 'less', 'more', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'sed', 'awk', 'wc',
-  'ls', 'echo', 'printf', 'open', 'code', 'vim', 'vi', 'nano', 'git', 'gh', 'find', 'jq', 'sort',
-  'uniq', 'cut', 'tr', 'diff', 'touch', 'rm', 'mv', 'cp', 'mkdir', 'chmod', 'test', '[', 'kill',
-  'pkill', 'lsof', 'ps', 'which', 'type', 'stat', 'file', 'du', 'tee', 'xargs', 'curl', 'wget',
-])
+import { expandShellWord, shellWord, splitShell } from './shell'
 
-const WRAPPERS = new Set(['env', 'sudo', 'time', 'nice', 'nohup', 'exec', 'command', 'caffeinate', 'stdbuf'])
+const WRAPPERS = new Set(['env', 'sudo', 'time', 'nice', 'nohup', 'exec', 'command', 'caffeinate', 'stdbuf', 'rtk', 'npx', 'bunx'])
+const REDUCERS = new Set(['head', 'sort', 'wc', 'uniq', 'cut'])
 
 const RUNNER = new RegExp(
-  '(?:^|[\\s/])(?:' +
+  '^(?:' +
     [
       'py\\.?test',
       'python[\\d.]*(?:\\s+-\\S+)*\\s+-m\\s+(?:pytest|unittest|nose2?)',
@@ -41,8 +37,6 @@ const RUNNER = new RegExp(
     ')(?=$|[\\s;&|)])',
 )
 
-const REDIRECT = /(?:^|\s)(?:1|&)?>>?\s*("[^"]+"|'[^']+'|[^\s;&|<>]+)/
-
 export type TestCommand = {
   /** The segment that runs the tests. */
   segment: string
@@ -52,15 +46,21 @@ export type TestCommand = {
   key: string
   /** Where its output is written, when the command sends it to a file. */
   path?: string
-}
-
-function unquote(s: string): string {
-  return s.replace(/^(["'])(.*)\1$/, '$2')
+  /** An existing file is being appended to. */
+  isAppend?: true
+  /** The command has a log target whose path can't be determined statically. */
+  logUnavailable?: true
+  /** The first pipe stage that holds or reduces counts before the monitor sees them. */
+  bufferedBy?: string
 }
 
 /** Joins and folds a path the way a shell would see it from `base`. */
 export function resolvePath(base: string, rel: string, home?: string): string {
-  let p = unquote(rel)
+  return absolutePath(base, shellWord(rel), home)
+}
+
+function absolutePath(base: string, value: string, home?: string): string {
+  let p = value
   if (p === '~' || p.startsWith('~/')) {
     if (!home) return p
     p = home + p.slice(1)
@@ -75,46 +75,137 @@ export function resolvePath(base: string, rel: string, home?: string): string {
   return `/${out.join('/')}`
 }
 
-function program(segment: string): string {
-  for (const token of segment.trim().split(/\s+/)) {
-    if (/^\w+=/.test(token) || WRAPPERS.has(token)) continue
-    return token.split('/').at(-1) ?? token
+function invocation(words: readonly string[]): string[] {
+  let i = 0
+  while (i < words.length) {
+    const word = shellWord(words[i]!)
+    const name = word.split('/').at(-1) ?? word
+    if (/^\w+=/.test(word)) i++
+    else if (WRAPPERS.has(name)) {
+      i++
+      while (words[i]?.startsWith('-')) {
+        const option = words[i++]!
+        if (option === '--') break
+        if (name === 'command' && /^-[vV]/.test(option)) return []
+        if (((name === 'npx' || name === 'bunx') && (option === '-p' || option === '--package')) ||
+            (name === 'sudo' && /^-(?:u|g|C|D|h|p|R|T|t|U)$/.test(option)) ||
+            (name === 'env' && (option === '-u' || option === '--unset')) ||
+            (name === 'nice' && (option === '-n' || option === '--adjustment')) ||
+            (name === 'stdbuf' && /^-[ioe]$/.test(option))) i++
+      }
+    } else {
+      const action = words[i + 1]
+      if ((['uv', 'poetry', 'pipenv'].includes(name) && action === 'run') ||
+          (['bundle', 'npm', 'pnpm', 'yarn'].includes(name) && action === 'exec') ||
+          (['pnpm', 'yarn'].includes(name) && action === 'dlx')) {
+        i += 2
+        if (words[i] === '--') i++
+      } else return [name, ...words.slice(i + 1).map(shellWord)]
+    }
   }
-  return ''
+  return []
 }
 
-const REDIRECTS = /\s*(?:\d|&)?>>?\s*(?:&\d|"[^"]+"|'[^']+'|[^\s;&|<>]+)/g
+function runner(args: readonly string[]): string | undefined {
+  // Spaces inside one argument can't turn it into multiple shell words.
+  return RUNNER.exec(args.map(word => word.replace(/\s/g, '\u0000')).join(' '))?.[0]
+}
 
-function withoutRedirects(segment: string): string {
-  return segment.replace(REDIRECTS, '').replace(/\s+/g, ' ').trim()
+const ASSIGNMENT = /^([A-Za-z_]\w*)=/
+
+function rememberAssignments(words: readonly string[], variables: Map<string, string>): void {
+  const exported = words[0] === 'export'
+  if (!exported && words.some(word => !ASSIGNMENT.test(word))) return
+  for (const word of exported ? words.slice(1) : words) {
+    const match = ASSIGNMENT.exec(word)
+    const name = match?.[1]
+    if (!match || !name) continue
+    const value = expandShellWord(word.slice(match[0].length), variables, true)
+    if (value === undefined) variables.delete(name)
+    else variables.set(name, value)
+  }
+}
+
+function logTarget(run: TestCommand, raw: string, variables: ReadonlyMap<string, string>, dir: string | undefined, home?: string) {
+  const value = expandShellWord(raw, variables)
+  if (!value || (!dir && !value.startsWith('/') && !(home && value.startsWith('~/')))) {
+    run.logUnavailable = true
+    return
+  }
+  const path = absolutePath(dir ?? '/', value, home)
+  if (path !== '/dev/null') run.path = path
 }
 
 export function findTestCommand(command: string, cwd: string, home?: string): TestCommand | undefined {
-  // Pipes split too, so `pytest | tee log` gives the tee its own segment.
-  const segments = command.split(/\s*(?:&&|\|\||;|\n|\|)\s*/)
-  let dir = cwd
+  const segments = splitShell(command)
+  const variables = new Map<string, string>()
+  if (home) variables.set('HOME', home)
+  let dir: string | undefined = cwd
   for (const [i, segment] of segments.entries()) {
-    const prog = program(segment)
+    if (!/^\|&?$/.test(segments[i - 1]?.separator ?? '') && !/^(?:\|&?|&)$/.test(segment.separator)) {
+      rememberAssignments(segment.words, variables)
+    }
+    const argv = invocation(segment.words)
+    const prog = argv[0]
     if (prog === 'cd') {
-      const target = segment.trim().split(/\s+/)[1]
-      if (target) dir = resolvePath(dir, target, home)
+      const target = segment.words.at(-1)
+      if (argv.length > 1 && target) {
+        const value = expandShellWord(target, variables)
+        dir = value && (dir || value.startsWith('/') || (home && value.startsWith('~/'))) ? absolutePath(dir ?? '/', value, home) : undefined
+      }
       continue
     }
-    if (!prog || READERS.has(prog) || !RUNNER.test(` ${segment}`)) continue
-    const found: TestCommand = { segment: segment.trim(), dir, key: `${dir}|${withoutRedirects(segment)}` }
-    const target = REDIRECT.exec(segment)?.[1]
-    if (target && !target.startsWith('&') && unquote(target) !== '/dev/null') {
-      found.path = resolvePath(dir, target, home)
-    } else {
-      const next = segments[i + 1]?.trim() ?? ''
-      if (program(next) === 'tee') {
-        const file = next.split(/\s+/).slice(1).filter(a => !a.startsWith('-')).at(-1)
-        if (file) found.path = resolvePath(dir, file, home)
+    if (!runner(argv)) continue
+    const found: TestCommand = { segment: segment.text, dir: dir ?? cwd, key: `${dir ?? cwd}|${segment.words.join(' ')}` }
+    const redirect = segment.redirects.findLast(({ op }) => /^(?:[1&])?(?:>>?|>\|)$/.test(op))
+    if (redirect) {
+      logTarget(found, redirect.target, variables, dir, home)
+      if (found.path && redirect.op.endsWith('>>')) found.isAppend = true
+    }
+    for (let stage = i + 1; stage < segments.length && /^\|&?$/.test(segments[stage - 1]!.separator); stage++) {
+      const pipe = segments[stage]!
+      const [name, ...args] = invocation(pipe.words)
+      if (name === 'tee' && !found.path && !redirect) {
+        const file = pipe.words.slice(1).findLast(word => !shellWord(word).startsWith('-'))
+        if (!file) continue
+        logTarget(found, file, variables, dir, home)
+        if (found.path && args.some(arg => arg === '-a' || arg === '--append')) found.isAppend = true
+        break
+      }
+      if (!found.path && !found.bufferedBy && (REDUCERS.has(name ?? '') ||
+          (name === 'tail' && !args.some(arg => /^--follow(?:=|$)|^-[^-]*[fF]/.test(arg))) ||
+          (name && ['grep', 'egrep', 'fgrep', 'rg'].includes(name) &&
+            args.some(arg => /^--(?:count(?:-matches)?|quiet|files-with-matches|max-count)(?:=|$)|^-[a-zA-Z]*[cqlm]/.test(arg))))) {
+        found.bufferedBy = shorten(`| ${pipe.text}`, 80)
       }
     }
     return found
   }
   return undefined
+}
+
+/** A duration estimate can use another invocation of the same test selection. */
+export function suiteKey(command: Pick<TestCommand, 'dir' | 'segment'>): string | undefined {
+  const args = invocation(splitShell(command.segment)[0]?.words ?? [])
+  const runnerName = runner(args)
+  if (!runnerName) return undefined
+  const name = /\bpy\.?test$/.test(runnerName) ? 'pytest' : runnerName.replace(/\s+run\s+/, ' ')
+  const options = args.slice(runnerName.split(' ').length)
+  const selection: string[] = []
+  for (let i = 0; i < options.length; i++) {
+    const option = options[i]!
+    if (/^-(?:[qv]+|r[A-Za-z]+)$|^--(?:quiet|verbose|color=\w+)$/.test(option)) continue
+    if (name === 'pytest') {
+      if (option === '-p' && options[i + 1] === 'no:cacheprovider') { i++; continue }
+      if (option === '-pno:cacheprovider' || option === '-p=no:cacheprovider') continue
+      // The full suite can provide a rough duration when a few paths are excluded.
+      if (/^--ignore(?:-glob)?=/.test(option)) continue
+      if (/^--ignore(?:-glob)?$/.test(option)) { i++; continue }
+    }
+    selection.push(option.replace(/^\.\//, ''))
+  }
+  const dir = command.dir.replace(/\/\.claude\/worktrees\/[^/]+(?=\/|$)/, '')
+  return JSON.stringify([dir, name, selection])
 }
 
 /** A command short enough for one line of the pane. */
