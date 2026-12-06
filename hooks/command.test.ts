@@ -110,3 +110,10 @@ test('one command run again has one key, wherever it writes its log', async () =
   expect(a?.key).toBe(b?.key)
   expect(findTestCommand('cd /repo && .venv/bin/python -m pytest -q tests/x.py', '/x')?.key).not.toBe(a?.key)
 })
+
+test('RTK proxy keeps the test command identity', async () => {
+  const command = 'npx vitest run test/sbx.test.ts'
+  const run = findTestCommand(command, '/repo')
+  expect(run?.key).toBe('/repo|npx vitest run test/sbx.test.ts')
+  expect(findTestCommand(`rtk proxy ${command} 2>&1 | head -40`, '/repo')?.key).toBe(run?.key)
+})

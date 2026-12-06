@@ -39,6 +39,8 @@ export type Run = {
   logUnavailable?: true
   /** The run ended without a readable test result. */
   outputMissing?: true
+  /** The tool returned a truncated capture rather than the full runner output. */
+  isTruncated?: true
   /** The runner, as `parse.ts` names it (`pytest`, `jest`, `go`...). */
   framework: string
   frameworkLabel: string
@@ -80,6 +82,8 @@ export type Run = {
   /** The test, file or package the runner is on now. */
   current?: string
   failures: Failure[]
+  /** Test names explicitly reported as passed by the runner. */
+  passes?: string[]
   summary?: string
   duration?: string
   exitCode?: number

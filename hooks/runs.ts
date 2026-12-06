@@ -6,7 +6,7 @@ import { findTestCommand, suiteKey } from './command'
 import type { TestCommand } from './command'
 import { stopwatch } from './format'
 import type { IconKind } from './icons'
-import { describe, fmt, parseLog, sum } from './parse'
+import { describe, fmt, parseLog, sum, testName } from './parse'
 import type { Parsed } from './parse'
 
 export const TICK_MS = 2000
@@ -58,7 +58,7 @@ export function absorb(run: Run, p: Parsed, now: number, size: number, outputAt:
     lastOutputAt: outputAt,
     checkedAt: now,
   }
-  for (const key of ['total', 'fraction', 'suites', 'current', 'summary', 'duration', 'exitCode'] as const) {
+  for (const key of ['total', 'fraction', 'suites', 'current', 'summary', 'duration', 'exitCode', 'passes', 'isTruncated'] as const) {
     if (p[key] === undefined) delete next[key]
     else Object.assign(next, { [key]: p[key] })
   }
@@ -169,6 +169,7 @@ export function source(r: Run): Partial<Run> {
 
 export function headline(r: Run): string {
   if (r.outputMissing) return `${r.frameworkLabel} · Output not found`
+  if (r.isTruncated) return `${r.frameworkLabel} · Output truncated by RTK`
   const parts = [r.frameworkLabel]
   if (r.fraction !== undefined && !r.isDone) parts.push(`${Math.floor(r.fraction * 100)}%`)
   const bad = r.counts.failed + r.counts.errored
@@ -203,6 +204,9 @@ export function statusOf(r: Run, now: number): Status {
   if (r.isInterrupted) {
     return { word: 'Interrupted', key: 'interrupted', color: 'warning', hex: COLORS.errored, glyph: '■', icon: 'interrupted' }
   }
+  if (r.isDone && r.isTruncated && !r.isFailed) {
+    return { word: 'Output truncated', key: 'missing', color: 'warning', hex: COLORS.errored, glyph: '◌', icon: 'quiet' }
+  }
   if (!r.isDone) {
     if (hasQuietLog(r, now)) {
       const word = sum(r.counts) ? 'No new output' : 'No output yet'
@@ -216,8 +220,26 @@ export function statusOf(r: Run, now: number): Status {
 }
 
 /** What a finished run keeps across sessions: no samples, the first failures. */
-export function compactRun(r: Run): Run {
-  return { ...r, samples: [], failures: r.failures.slice(0, 25) }
+export function compactRun(r: Run, earlier: readonly Run[] = []): Run {
+  const { passes, ...run } = r
+  const names: string[] = []
+  if (passes?.length && isWhole(run)) {
+    // The store is limited to 4 MiB. Keep names that can clear a known failure first.
+    const failed = new Set(earlier
+      .filter(old => old.cwd === r.cwd && old.framework === r.framework && old.startedAt < r.startedAt)
+      .flatMap(old => old.failures.map(failure => testName(r.framework, failure.name))))
+    const matches: string[] = []
+    const others: string[] = []
+    for (const name of passes) (failed.has(testName(r.framework, name)) ? matches : others).push(name)
+    let budget = 4096
+    for (const name of [...matches, ...others]) {
+      const bytes = 3 * (JSON.stringify(name).length + 1)
+      if (bytes > budget) continue
+      names.push(name)
+      budget -= bytes
+    }
+  }
+  return { ...run, samples: [], failures: r.failures.slice(0, 25), ...(names.length ? { passes: names } : {}) }
 }
 
 export function isRun(v: unknown): v is Run {
@@ -284,6 +306,7 @@ function hasQuietLog(r: Run, now: number): boolean {
 }
 
 export function outputNotice(r: Run, now: number): string | undefined {
+  if (r.isTruncated) return 'Output truncated by RTK · Counts may be incomplete'
   if (r.logUnavailable && !r.outputMissing) return 'Redirected log could not be found'
   if (r.isDone) return undefined
   if (r.bufferedBy) return `Output held by ${r.bufferedBy} · Counts arrive when the command ends`
@@ -326,6 +349,9 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
   } else if (r.isInterrupted) {
     parts.push(r.fraction !== undefined && r.fraction < 1 ? `■ stopped at ${Math.floor(r.fraction * 100)}%` : '■ stopped')
     if (bad) parts.push(`✕ ${fmt(bad)}`)
+  } else if (r.isTruncated) {
+    parts.push('Output truncated by RTK')
+    if (bad) parts.push(`✕ ${fmt(bad)}`)
   } else {
     parts.push(`✓ ${fmt(r.counts.passed)} passed`)
     if (bad) parts.push(`✕ ${fmt(bad)} failed`)
@@ -345,8 +371,9 @@ export function expectedTotal(runs: readonly Run[], key: string): number | undef
   return n > 0 ? n : undefined
 }
 
-function isWhole(run: Run): boolean {
-  return run.isDone && !run.outputMissing && !run.isInterrupted && (run.exitCode ?? 0) <= 128 &&
+export function isWhole(run: Run): boolean {
+  return run.isDone && !run.outputMissing && !run.isTruncated && !run.isInterrupted &&
+    (run.exitCode ?? 0) >= 0 && (run.exitCode ?? 0) <= 128 &&
     typeof run.isFailed === 'boolean' && sum(run.counts) > 0
 }
 

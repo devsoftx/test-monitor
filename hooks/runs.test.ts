@@ -2,7 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 import type { Run } from '../types'
 import { findTestCommand } from './command'
-import { expectedDuration, expectedTotal, follow, MISSING_LOG_MS, newRun, progressOf, statusLine, statusOf } from './runs'
+import { parseLog } from './parse'
+import { absorb, compactRun, expectedDuration, expectedTotal, follow, MISSING_LOG_MS, newRun, outputNotice, progressOf, statusLine, statusOf } from './runs'
 import type { EngineInterface } from 'claude-code'
 
 const NOW = 10_000_000
@@ -132,4 +133,18 @@ test('a file created near the end of the grace period is still read', async () =
   expect(done.isDone).toBe(true)
   expect(done.counts.passed).toBe(1)
   expect(done.outputMissing).toBe(undefined)
+})
+
+test('a run RTK cut short says so, and history keeps no passing names', async () => {
+  const parsed = parseLog(
+    [' ✓ test/a.test.ts > a > works 1ms', '[RTK:PASSTHROUGH] Output truncated (9699 chars → 2000 chars)', ''].join('\n'),
+    'rtk vitest --reporter=verbose',
+  )
+  const r = { ...absorb(run({ framework: 'vitest', frameworkLabel: 'Vitest' }), parsed, NOW, 10, NOW), isDone: true }
+
+  expect(r.isTruncated).toBe(true)
+  expect(r.passes).toEqual(['test/a.test.ts > a > works'])
+  expect(outputNotice(r, NOW)).toContain('RTK')
+  expect(outputNotice({ ...r, isTruncated: undefined }, NOW)).toBe(undefined)
+  expect('passes' in compactRun(r)).toBe(false)
 })

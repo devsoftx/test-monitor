@@ -11,6 +11,8 @@ export type Parsed = {
   suites?: { passed: number; failed: number; total?: number }
   current?: string
   failures: Failure[]
+  passes?: string[]
+  isTruncated?: true
   summary?: string
   duration?: string
   isDone: boolean
@@ -36,6 +38,8 @@ type Tally = {
   suites: { passed: number; failed: number; total?: number; index?: number }
   current?: string
   failures: Failure[]
+  passes: Set<string>
+  isTruncated?: true
   summary?: string
   duration?: string
   isDone: boolean
@@ -67,6 +71,11 @@ const KEYS: readonly Key[] = ['passed', 'failed', 'skipped', 'errored']
 
 export const zero = (): Counts => ({ passed: 0, failed: 0, skipped: 0, errored: 0 })
 export const sum = (c: Counts): number => c.passed + c.failed + c.skipped + c.errored
+
+export function testName(framework: string, name: string): string {
+  // Vitest's verbose and failure reporters use different separators.
+  return framework === 'vitest' ? name.replaceAll(' › ', ' > ') : name
+}
 // A table cell may hold `-` for none.
 const num = (s: string | undefined): number => {
   const n = Number(s)
@@ -184,9 +193,14 @@ function once(t: Tally, key: string): boolean {
   return true
 }
 
-const pass = (i: number): Rule[1] => (m, t) => {
+function passed(t: Tally, name: string): void {
   t.live.passed++
+  t.passes.add(name.trim())
+}
+
+const pass = (i: number): Rule[1] => (m, t) => {
   t.current = g(m, i)
+  passed(t, t.current)
 }
 const skip: Rule[1] = (_m, t) => {
   t.live.skipped++
@@ -215,6 +229,7 @@ function outcome(t: Tally, word: string, name: string, map: Record<string, Key>)
   if (!key) return
   t.current = name
   if (key === 'failed' || key === 'errored') failed(t, name, undefined, undefined, key)
+  else if (key === 'passed') passed(t, name)
   else t.live[key]++
 }
 
@@ -232,6 +247,15 @@ const pytest: Framework = {
     /^=*\s*(?:\d+ [a-z]+, )*\d+ (?:passed|failed)\b.* in [\d.]+s\b/m,
   ],
   rules: [
+    [/^Pytest: (.+)$/, (m, t) => {
+      const c = phrase(g(m, 1))
+      if (!c) return
+      t.final = c
+      t.total = sum(c)
+      t.summary = g(m, 1)
+      t.isDone = true
+    }],
+    [/^\d+\. \[(?:FAIL|ERROR)\] (\S+)/, (m, t) => { fail(t, g(m, 1)) }],
     [
       /^collected (\d+) items?(?: \/ (\d+) deselected)?(?: \/ (\d+) selected)?/,
       (m, t) => {
@@ -378,6 +402,15 @@ const vitest: Framework = {
   command: /\bvitest\b/,
   signature: [/^\s*Test Files\s+\d/m, /^\s*(?:RUN|DEV)\s+v\d+\.\d+/m],
   rules: [
+    [/^PASS \((\d+)\) FAIL \((\d+)\)$/, (m, t) => {
+      const c = { ...zero(), passed: num(m[1]), failed: num(m[2]) }
+      t.final = c
+      t.total = sum(c)
+      t.summary = describe(c)
+      t.isDone = true
+    }],
+    [/^\d+\.\s+FAIL\s+(.+)$/, (m, t) => { fail(t, g(m, 1)) }],
+    [/^Time: (\d+(?:\.\d+)?m?s)$/, durationAt(1)],
     [
       /^\s*([✓√❯×✗↓])\s+(\S+\.(?:[cm]?[jt]sx?|vue|svelte))\s+\((\d+) tests?(?: \| (\d+) failed)?(?: \| (\d+) skipped)?\)/,
       (m, t) => {
@@ -518,6 +551,7 @@ const go: Framework = {
           if (action === 'run') t.current = j.Test
           const key = GO_ACTION[action]
           if (key === 'failed') failed(t, j.Test, j.Package)
+          else if (key === 'passed') passed(t, j.Test)
           else if (key) t.live[key]++
         } else if (j.Package && (action === 'pass' || action === 'fail')) {
           t.suites[action === 'pass' ? 'passed' : 'failed']++
@@ -528,11 +562,13 @@ const go: Framework = {
     [/^\s*--- (PASS|FAIL|SKIP): (\S+) \(([\d.]+s)\)/, (m, t) => {
       const key = GO_ACTION[g(m, 1).toLowerCase()]
       if (key === 'failed') failed(t, g(m, 2))
+      else if (key === 'passed') passed(t, g(m, 2))
       else if (key) t.live[key]++
     }],
     [/^(PASS|FAIL|SKIP) (\S+) \(([\d.]+s)\)$/, (m, t) => {
       const key = GO_ACTION[g(m, 1).toLowerCase()]
       if (key === 'failed') failed(t, g(m, 2))
+      else if (key === 'passed') passed(t, g(m, 2))
       else if (key) t.live[key]++
     }],
     [/^(ok|FAIL)\s+(\S+)\s+(?:[\d.]+s|\(cached\))/, (m, t) => {
@@ -852,6 +888,7 @@ const playwright: Framework = {
         const key = PLAYWRIGHT_MARK[g(m, 1)]
         t.current = g(m, 3)
         if (key === 'failed') failed(t, g(m, 3))
+        else if (key === 'passed') passed(t, g(m, 3))
         else if (key) t.live[key]++
       },
     ],
@@ -1318,6 +1355,7 @@ export function detect(text: string, command?: string, hint?: string): Framework
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g
 const EXIT = /^(?:exit=|exit code:? |Process exited with code )(-?\d+)$/i
+const RTK_TRUNCATION = /^\[RTK:PASSTHROUGH\] Output truncated\b/
 
 /** Reads a whole test log: stateless, so a reload or a reread gives the same answer. */
 export function parseLog(text: string, command?: string, hint?: string): Parsed {
@@ -1328,6 +1366,7 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
     bulk: zero(),
     suites: { passed: 0, failed: 0 },
     failures: [],
+    passes: new Set(),
     isDone: false,
     isFailed: false,
     seen: new Set(),
@@ -1338,6 +1377,10 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
     // A runner that redraws a line with \r leaves its last state last.
     const line = (raw.replace(/\r$/, '').split('\r').at(-1) ?? '').trimEnd()
     if (!line) continue
+    if (RTK_TRUNCATION.test(line)) {
+      t.isTruncated = true
+      continue
+    }
     const exit = EXIT.exec(line)
     if (exit) {
       t.exitCode = num(exit[1])
@@ -1385,6 +1428,8 @@ function finish(fw: Framework, t: Tally): Parsed {
     isFailed: t.isFailed || counts.failed + counts.errored > 0,
     isInterrupted,
   }
+  if (t.passes.size) out.passes = [...t.passes]
+  if (t.isTruncated) out.isTruncated = true
   const total = t.total ?? (t.isDone && sum(counts) > 0 ? sum(counts) : undefined)
   if (total !== undefined) out.total = total
   if (fraction !== undefined) out.fraction = Math.max(0, Math.min(1, fraction))

@@ -243,6 +243,36 @@ const band = {
   },
 } as const
 
+test('the overview and band drop fix actions after a passing rerun', async ($, on) => {
+  let now = 1_000_000
+  on('session.cwd', () => ({ value: '/repo/web' }))
+  on('clock.now', () => ({ value: now++ }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('tool.call', (_, e) => ({
+    result: {
+      stdout: e.tool_use_id === 'failing' ? JEST_OUTPUT : 'Tests:       2 passed, 2 total\n',
+      stderr: '', interrupted: false,
+    },
+  }))
+  await $.tool.call({ tool: 'Bash', command: 'git status; npx jest', tool_use_id: 'failing' })
+  const overview = await $.ui.mount({ ...pane(120), surface: 'desktop' })
+  const above = await $.ui.mount({ ...band, surface: 'desktop' })
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 1')
+  expect((await above.find({ type: 'Button', key: 'band-fix' }))?.props.label).toBe('Fix 1 in new session')
+
+  await $.tool.call({ tool: 'Bash', command: 'npx jest | tail -20', tool_use_id: 'passing' })
+  expect(await overview.find({ type: 'Text', text: /^Failing now/ })).toBe(undefined)
+  expect(await overview.find({ type: 'Button', key: 'now-here' })).toBe(undefined)
+  expect(await overview.find({ type: 'Button', key: 'now-session' })).toBe(undefined)
+  expect(await above.find({ type: 'Button', key: 'band-fix' })).toBe(undefined)
+  expect((await overview.find({ type: 'Button', key: 'open-failing' }))?.props.label).toBe('git status; npx jest')
+  await above.unmount()
+  await overview.unmount()
+})
+
 test('the band shows a run that just failed, with its fix, and hides on request', async ($, on) => {
   engine(on, JEST_OUTPUT)
   const sent: { text: string }[] = []

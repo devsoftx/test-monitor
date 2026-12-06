@@ -93,6 +93,7 @@ function invocation(words: readonly string[]): string[] {
             (name === 'nice' && (option === '-n' || option === '--adjustment')) ||
             (name === 'stdbuf' && /^-[ioe]$/.test(option))) i++
       }
+      if (name === 'rtk' && words[i] && shellWord(words[i]!) === 'proxy') i++
     } else {
       const action = words[i + 1]
       if ((['uv', 'poetry', 'pipenv'].includes(name) && action === 'run') ||
@@ -156,7 +157,9 @@ export function findTestCommand(command: string, cwd: string, home?: string): Te
       continue
     }
     if (!runner(argv)) continue
-    const found: TestCommand = { segment: segment.text, dir: dir ?? cwd, key: `${dir ?? cwd}|${segment.words.join(' ')}` }
+    const [program, action] = segment.words.map(shellWord)
+    const words = program?.split('/').at(-1) === 'rtk' && action === 'proxy' ? segment.words.slice(2) : segment.words
+    const found: TestCommand = { segment: segment.text, dir: dir ?? cwd, key: `${dir ?? cwd}|${words.join(' ')}` }
     const redirect = segment.redirects.findLast(({ op }) => /^(?:[1&])?(?:>>?|>\|)$/.test(op))
     if (redirect) {
       logTarget(found, redirect.target, variables, dir, home)
