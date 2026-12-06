@@ -1,0 +1,5 @@
+# Written by Claude Code when it loads the mod: the engine's types, not source.
+.claude-plugin/types/
+.DS_Store
+*.log
+node_modules/

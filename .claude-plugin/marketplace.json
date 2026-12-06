@@ -1,0 +1,13 @@
+{
+  "name": "test-monitor",
+  "owner": {
+    "name": "devsoftx"
+  },
+  "plugins": [
+    {
+      "name": "test-monitor",
+      "source": "./",
+      "description": "Watch every test run your AI agents start, live, and send failing tests to a new session to fix"
+    }
+  ]
+}
