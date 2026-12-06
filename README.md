@@ -154,6 +154,11 @@ claude --plugin-dir .      # a session with the mod loaded from this folder
 npm --prefix codex test    # runs the Codex adapter tests
 ```
 
+The [Claude plugin workflow](https://github.com/devsoftx/test-monitor/actions/workflows/claude-plugin.yml)
+runs on pull requests and pushes to `main`, and can also be run manually.
+Download `test-monitor-claude-<version>.zip` from a successful run's artifacts
+to upload it to Claude. The workflow validates and tests the contents of that ZIP.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
