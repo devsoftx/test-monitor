@@ -186,6 +186,8 @@ const WINDOW_WORDS: Record<Filter['window'], { button: string; caption: string; 
 const UI_RUNNERS = new Set(['playwright', 'cypress', 'wdio'])
 
 export const register: Register = on => {
+  let loadedVersion: Promise<string | undefined> | undefined
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'test-monitor',
@@ -436,6 +438,12 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Text, Button, Progress } = ui
+    const version = await (loadedVersion ??= $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)
+      .then(contents => {
+        const version = JSON.parse(contents)?.version
+        return typeof version === 'string' && version ? `v${version}` : undefined
+      })
+      .catch(() => undefined))
     // The terminal draws no Svg (its table may still name one): it gets glyphs and character bars.
     const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
     const session = await read($, runs)
@@ -634,9 +642,10 @@ export const register: Register = on => {
         <Box flexDirection="column" gap="md" padding="sm">
           <Box flexDirection="row" justifyContent="space-between" alignItems="center">
             <Button key="back" plain label="← All runs" onPress={() => open('')} />
-            <Text dimColor tabular>
-              {elapsed}
-            </Text>
+            <Box flexDirection="row" alignItems="center" gap="sm">
+              {version && <Text size="footnote" dimColor>{version}</Text>}
+              <Text dimColor tabular>{elapsed}</Text>
+            </Box>
           </Box>
           <Box flexDirection="row" gap="sm" alignItems="center">
             {picture(languageBadge(r.framework, r.language), r.language ? `${r.frameworkLabel}, ${r.language}` : r.frameworkLabel, 32)}
@@ -854,9 +863,10 @@ export const register: Register = on => {
       <Box flexDirection="column" gap="md" padding="sm">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
           <Box flexDirection="column" flexShrink={1}>
-            <Text size="title" weight="bold">
-              Test Monitor
-            </Text>
+            <Box flexDirection="row" alignItems="center" flexWrap="wrap" gap="xs">
+              <Text size="title" weight="bold">{TITLE}</Text>
+              {version && <Text size="footnote" dimColor>{version}</Text>}
+            </Box>
             <Text size="footnote" dimColor>
               {`${runningRuns ? `${runningRuns} running now · ` : ''}Every test command your agents run, as it runs`}
             </Text>
