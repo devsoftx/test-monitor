@@ -5,6 +5,7 @@ import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, resolve } from 'node:path'
 import { findTestCommand, shorten } from '../hooks/command.ts'
+import { countFixedTests } from '../hooks/fix.ts'
 import { describe, parseLog, sum } from '../hooks/parse.ts'
 import { absorb, expectedDuration, expectedTotal, finishMissing, hasTestOutput, missingLogExpired, newRun, readLog, sampled } from '../hooks/runs.ts'
 import { openStore } from './store.ts'
@@ -121,6 +122,14 @@ function completed(run: CodexRun, text: string, now: number, exitCode?: number, 
   }
 }
 
+function saveCompleted(store: RunStore, run: CodexRun): CodexRun {
+  const fixedCount = run.outcome === 'passed' || run.outcome === 'failed'
+    ? countFixedTests(run, store.list(run.workspace)) : 0
+  const finished = fixedCount ? { ...run, fixedCount } : run
+  store.finish(finished)
+  return finished
+}
+
 export async function captureHook(input: unknown, now = Date.now()): Promise<void> {
   const event = record(input)
   const sessionId = string(event.session_id)
@@ -174,7 +183,7 @@ export async function captureHook(input: unknown, now = Date.now()): Promise<voi
     const useLog = logResult && hasTestOutput(logResult)
     const text = useLog ? log! : response.text
     if (run.path && !useLog) run = { ...run, logUnavailable: true }
-    store.finish(completed(run, text, now, response.exitCode, response.isInterrupted, mark?.size ?? 0))
+    saveCompleted(store, completed(run, text, now, response.exitCode, response.isInterrupted, mark?.size ?? 0))
     store.expire(now)
   } finally {
     store.close()
@@ -228,8 +237,7 @@ export function observeRuns(store: RunStore) {
       if (text !== undefined) {
         const parsed = parseLog(text, run.command)
         if (run.isManual && parsed.isDone) {
-          next = completed(base, text, now, undefined, false, mark.size)
-          store.finish(next)
+          next = saveCompleted(store, completed(base, text, now, undefined, false, mark.size))
         } else {
           const parsedRun = absorb(base, { ...parsed, isDone: false, isInterrupted: false }, now, mark.size, mark.mtimeMs)
           next = { ...base, ...parsedRun, outcome: 'running' }

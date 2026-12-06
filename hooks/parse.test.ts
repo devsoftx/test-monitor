@@ -742,3 +742,64 @@ test('a pytest run stopped mid-line still counts the marks it printed', async ()
   expect(p.counts).toEqual({ passed: 7, failed: 2, skipped: 1, errored: 0 })
   expect(p.isInterrupted).toBe(true)
 })
+
+test('the tests a runner names as passing are kept by name, so a later run can clear a failure', async () => {
+  const vitest = parseLog(
+    log(' ✓ test/sbx.test.ts > sbx > carries the token 3ms', '   ✓ sbx > uses the stand-in 1ms', ' ✓ test/sbx.test.ts > sbx > carries the token 3ms'),
+    'npx vitest run --reporter=verbose',
+  )
+  expect(vitest.passes).toEqual(['test/sbx.test.ts > sbx > carries the token', 'sbx > uses the stand-in'])
+  expect(vitest.counts.passed).toBe(3)
+
+  const pytest = parseLog(log('tests/test_a.py::test_x PASSED [ 50%]', 'tests/test_a.py::test_y FAILED [100%]'), 'pytest -v')
+  expect(pytest.passes).toEqual(['tests/test_a.py::test_x'])
+
+  const go = parseLog(log('=== RUN   TestA', '--- PASS: TestA (0.00s)', '=== RUN   TestB', '--- FAIL: TestB (0.00s)'), 'go test -v ./...')
+  expect(go.passes).toEqual(['TestA'])
+
+  // A runner that prints only counts names nothing.
+  expect(parseLog(log('......F', ''), 'pytest -q').passes).toBe(undefined)
+})
+
+test("RTK's condensed Vitest and pytest summaries give the counts and the failing tests", async () => {
+  const failing = parseLog(
+    log('PASS (72) FAIL (2)', '', '1.  FAIL  test/sbx.test.ts > sbx > carries the token', '2.  FAIL  test/sbx.test.ts > sbx > uses the stand-in', '', 'Time: 1200ms'),
+    'rtk vitest test/sbx.test.ts test/sandbox.test.ts',
+  )
+  expect(failing.counts).toEqual({ passed: 72, failed: 2, skipped: 0, errored: 0 })
+  expect(failing.failures.map(f => f.name)).toEqual(['test/sbx.test.ts > sbx > carries the token', 'test/sbx.test.ts > sbx > uses the stand-in'])
+  expect(failing.isFailed).toBe(true)
+  expect(failing.isDone).toBe(true)
+  expect(failing.duration).toBe('1200ms')
+
+  const passing = parseLog(log('PASS (74) FAIL (0)', '', 'Time: 900ms'), 'rtk vitest')
+  expect(passing.counts).toEqual({ passed: 74, failed: 0, skipped: 0, errored: 0 })
+  expect(passing.isFailed).toBe(false)
+  expect(passing.summary).toBe('74 passed')
+
+  const pytest = parseLog(log('Pytest: 2 passed, 1 failed', '', 'Failures:', '1. [FAIL] tests/test_a.py::test_y', '     assert 1 == 2'), 'rtk pytest -q tests')
+  expect(pytest.counts).toEqual({ passed: 2, failed: 1, skipped: 0, errored: 0 })
+  expect(pytest.failures.map(f => f.name)).toEqual(['tests/test_a.py::test_y'])
+  expect(pytest.isFailed).toBe(true)
+  expect(parseLog(log('Pytest: 2 passed, 0 failed, 1 skipped', '', 'Failures:'), 'rtk pytest').counts).toEqual({ passed: 2, failed: 0, skipped: 1, errored: 0 })
+})
+
+test('output RTK cut short is marked truncated: its head is not the whole run', async () => {
+  const p = parseLog(
+    log(
+      ' RUN  v3.2.4 /repo',
+      '',
+      ' ✓ test/sbx.test.ts > sbx > carries the token 1ms',
+      ' ✓ test/sbx.test.ts > sbx > uses the stand-in 1ms',
+      '',
+      '[RTK:PASSTHROUGH] Output truncated (9699 chars → 2000 chars)',
+      '[full output: rtk recall 5ffd1738580e]',
+    ),
+    'rtk vitest --reporter=verbose',
+  )
+  expect(p.isTruncated).toBe(true)
+  expect(p.counts.passed).toBe(2)
+  expect(p.isDone).toBe(false)
+  expect(p.summary).toBe(undefined)
+  expect(parseLog(log(' Test Files  2 passed (2)', '      Tests  74 passed (74)'), 'npx vitest run').isTruncated).toBe(undefined)
+})

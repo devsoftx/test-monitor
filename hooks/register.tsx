@@ -5,7 +5,7 @@ import type { Filter, Page, Run } from '../types'
 import { bar, blocks, COLORS, donut, liveLines, rates, ring, runBars, span, sparkline, throughput } from './charts'
 import type { LivePoint } from './charts'
 import { findTestCommand, shorten } from './command'
-import { copyText, failingNow, failingOf, herePrompt, newSessionPrompt } from './fix'
+import { copyText, countFixedTests, currentFailures, failingNow, failingOf, herePrompt, newSessionPrompt } from './fix'
 import type { Failing } from './fix'
 import { ago, basename, compact, stamp, stopwatch } from './format'
 import { dot, languageBadge, metaIcon, statusIcon } from './icons'
@@ -17,6 +17,7 @@ import {
   durationOf,
   failureReport,
   finishMissing,
+  fixedSummary,
   follow,
   hasTestOutput,
   expectedDuration,
@@ -75,7 +76,7 @@ type Bash = BuiltinToolResults['Bash']
 
 /** Keeps a finished run where every session's pane can find it. */
 async function remember($: EngineInterface, r: Run): Promise<void> {
-  const kept = compactRun(r)
+  const kept = compactRun(r, r.passes?.length ? [...(await read($, runs)), ...(await read($, history))] : [])
   await $.store.set(`${STORE_PREFIX}${r.id}`, kept).catch(() => undefined)
   await update($, history, list => [kept, ...list.filter(x => x.id !== r.id)].slice(0, HISTORY_MAX))
 }
@@ -100,19 +101,36 @@ async function recall($: EngineInterface): Promise<void> {
 async function commit($: EngineInterface, change: (list: Run[]) => Run[]): Promise<void> {
   let ended: Run[] = []
   let after: Run[] = []
+  const stored = await read($, history)
   await update($, runs, list => {
-    after = change(list)
-    ended = after.filter(r => r.isDone && list.some(was => was.id === r.id && !was.isDone))
+    const changed = change(list)
+    const liveIds = new Set(list.filter(r => !r.isDone).map(r => r.id))
+    const ids = new Set(changed.map(r => r.id))
+    const prior = [...changed, ...stored.filter(r => !ids.has(r.id))]
+    ended = []
+    after = changed.map(r => {
+      if (!r.isDone || !liveIds.has(r.id)) return r
+      const fixedCount = countFixedTests(r, prior)
+      const finished = fixedCount ? { ...r, fixedCount } : r
+      ended.push(finished)
+      return finished
+    })
     return after
   })
   for (const r of ended) {
     await remember($, r)
     const who = r.agentLabel && r.agentLabel !== 'Claude' ? `${r.agentLabel}: ` : ''
-    const mark = r.outputMissing ? '◌' : r.isInterrupted ? '■' : r.isFailed ? '✕' : '✓'
-    const text = `${mark} ${who}${r.frameworkLabel}, ${r.isInterrupted ? 'stopped: ' : ''}${r.summary ?? describe(r.counts)}`
+    const status = statusOf(r, r.checkedAt)
+    const result = r.isTruncated ? 'Output truncated by RTK' : r.summary ?? describe(r.counts)
+    const detail = [fixedSummary(r), result].filter(Boolean).join(' · ')
+    const text = `${status.glyph} ${who}${r.frameworkLabel}, ${r.isInterrupted ? 'stopped: ' : ''}${detail}`
     $.ui.toast(text)
     if ((r.endedAt ?? 0) - r.startedAt >= NOTIFY_AFTER_MS) {
-      void $.ui.notify(text, { title: r.outputMissing ? 'Agent test output not found' : r.isFailed ? 'Agent tests failed' : 'Agent tests passed' }).catch(() => undefined)
+      const title = r.outputMissing ? 'Agent test output not found'
+        : r.isTruncated ? 'Agent test output truncated'
+        : r.isFailed ? 'Agent tests failed'
+        : status.word === 'Fixed' ? 'Agent tests fixed' : 'Agent tests passed'
+      void $.ui.notify(text, { title }).catch(() => undefined)
     }
   }
   $.ui.status(statusLine(after, Math.max(0, ...after.map(r => r.checkedAt))))
@@ -293,7 +311,11 @@ export const register: Register = on => {
       const text = stat?.kind === 'file' && stat.size > 0 ? await readLog($, full, stat.size).catch(() => '') : ''
       if (text.trim()) {
         const fromFile = parseLog(text, found.segment)
-        if (hasTestOutput(fromFile)) { parsed = fromFile; break }
+        if (hasTestOutput(fromFile)) {
+          if (!fromFile.isTruncated) { parsed = fromFile; break }
+          if (!hasTestOutput(parsed)) parsed = fromFile
+          continue
+        }
       }
       if (full === found.path) failedLog = true
     }
@@ -337,15 +359,16 @@ export const register: Register = on => {
     return { text: 'Test Monitor opened.' }
   })
 
-  // The band above the message box: the run going on now, or one that just
-  // failed, with what to do about it, without opening the pane.
+  // The band above the message box shows a live run or a recent failure or fix.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const list = await read($, runs)
     const ticked = await read($, clock)
     const now = Math.max(ticked, ...list.map(r => r.checkedAt), 0)
     const running = list.filter(r => !r.isDone)
-    const recent = list.find(r => r.isDone && (r.isFailed || r.isInterrupted) && now - (r.endedAt ?? r.checkedAt) < BAND_AFTER_MS)
+    const failures = running.length ? undefined : currentFailures(inWindow(list, await read($, history), { status: 'all', window: 'week', agent: '' }, now))
+    const recent = list.find(r => r.isDone && now - (r.endedAt ?? r.checkedAt) < BAND_AFTER_MS &&
+      (failures?.has(r.id) || r.isInterrupted || (r === list[0] && r.fixedCount)))
     const r = running[0] ?? recent
     if (!r || (await read($, bandHidden)) === r.id) return next(e)
 
@@ -359,7 +382,7 @@ export const register: Register = on => {
     const timing = r.isDone
       ? `ended ${ago(now - (r.endedAt ?? r.checkedAt))}`
       : [stopwatch(now - r.startedAt), left === undefined ? '' : `~${span(left)} left`].filter(Boolean).join(' · ')
-    const failing = failingOf(r)
+    const failing = failures?.get(r.id) ?? []
     const openRun = async () => {
       await update($, active, () => r.id)
       await $.ui.open({ id: PANE, title: TITLE })
@@ -369,7 +392,7 @@ export const register: Register = on => {
       <Box flexDirection="column" gap="xs" paddingX="sm">
         <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="wrap">
           <Text weight="semibold" color={st.color}>
-            {`${st.glyph} ${r.frameworkLabel}${!r.isDone && fraction !== undefined ? ` ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%` : ''}`}
+            {`${st.glyph} ${r.frameworkLabel}${st.word === 'Fixed' ? ' · Fixed' : ''}${!r.isDone && fraction !== undefined ? ` ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%` : ''}`}
           </Text>
           <Text dimColor>{shorten(r.label, 40)}</Text>
           <Text color="success" tabular>
@@ -378,6 +401,7 @@ export const register: Register = on => {
           <Text color={bad ? 'error' : 'subtle'} tabular>
             {`✕ ${fmt(bad)}`}
           </Text>
+          {r.fixedCount && <Text color="success" tabular>{`${fmt(r.fixedCount)} fixed`}</Text>}
           <Text dimColor tabular>
             {`↷ ${fmt(r.counts.skipped)}`}
           </Text>
@@ -584,6 +608,7 @@ export const register: Register = on => {
       const ringCaption = progress.isEstimate ? 'estimated' : r.total ? `${fmt(done)} of ${fmt(r.total)}` : 'tests so far'
       const detail = [
         notice,
+        fixedSummary(r),
         r.isDone ? (r.summary ?? describe(r.counts)) : left !== undefined ? `about ${span(left)} left` : 'running',
         speed !== undefined && speed > 0 ? `${speed >= 10 ? Math.round(speed) : speed.toFixed(1)} tests/s` : '',
       ]
@@ -726,7 +751,7 @@ export const register: Register = on => {
     const tests = forAgent.reduce((n, r) => n + sum(r.counts), 0)
     const averageMs = finished.length ? finished.reduce((n, r) => n + durationOf(r, now), 0) / finished.length : 0
     const byStatus = (status: Filter['status']) => forAgent.filter(r => matches(r, { ...f, status }, now)).length
-    const broken = failingNow(forAgent)
+    const broken = failingNow(pool).filter(({ run }) => !f.agent || (run.agentLabel ?? 'Claude') === f.agent)
 
     // Agents and where they ran, the reference's "most active sources".
     const sources = new Map<string, { label: string; detail: string; last: Run; runs: number }>()
@@ -752,7 +777,7 @@ export const register: Register = on => {
     const liveNotice = live ? outputNotice(live, now) : undefined
     const liveDetail = live
       ? live.isDone
-        ? [live.summary ?? describe(live.counts), live.duration ?? span(durationOf(live, now))].join(' · ')
+        ? [fixedSummary(live), liveNotice ?? live.summary ?? describe(live.counts), live.duration ?? span(durationOf(live, now))].filter(Boolean).join(' · ')
         : [
             liveNotice,
             liveProgress?.fraction === undefined ? '' : `${liveProgress.isEstimate ? '~' : ''}${Math.floor(liveProgress.fraction * 100)}%`,
@@ -810,6 +835,7 @@ export const register: Register = on => {
                 </Text>
               </Box>
             )}
+            {r.isFailed && r.fixedCount && <Text size="footnote" color="success" tabular>{`${fmt(r.fixedCount)} fixed`}</Text>}
             {meta('calendar', ago(now - r.startedAt))}
             {tags.map(t => (
               <Box key={`tag-${r.id}-${t}`}>{meta('tag', t)}</Box>

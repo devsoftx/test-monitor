@@ -26,9 +26,13 @@ The pane shows:
 - the test running now
 - the failing tests, with where and why when the runner prints them
 
-Each failing test has a checkbox, both in the overview's **Failing now** list
-(the failures of the latest run of each command) and in a run's detail. The
-action buttons work on the ticked tests, or on all of them when none is ticked:
+Each failing test has a checkbox in the overview's **Failing now** list and in
+a run's detail. A passing rerun clears failures from the same test command,
+even if the surrounding shell commands or output destination changed. A later
+run in the same folder with the same runner can also clear individual tests
+that it reports as passed by name. Empty or truncated output leaves earlier
+failures in place. The action buttons work on the ticked tests, or on all of
+them when none is ticked:
 
 - **Fix in new session** writes a request into the message box asking Claude to
   start a new session to fix those tests, with each test's command, repository
@@ -38,6 +42,10 @@ action buttons work on the ticked tests, or on all of them when none is ticked:
 - **Fix here** writes a prompt asking the current session to fix them; it is not
   sent until you send it.
 - **Copy** puts the list on the clipboard.
+
+A successful rerun that verifies a previously reported failure is labeled
+**Fixed**. When a rerun fixes a test and reports another failure, the monitor
+shows the number fixed alongside the failing result.
 
 
 ## Install in Claude Code
