@@ -243,12 +243,13 @@ const band = {
   },
 } as const
 
-test('the overview and band drop fix actions after a passing rerun', async ($, on) => {
+test('a verified rerun shows Fixed and removes obsolete fix actions', async ($, on) => {
   let now = 1_000_000
+  const statusLines: (string | undefined)[] = []
   on('session.cwd', () => ({ value: '/repo/web' }))
   on('clock.now', () => ({ value: now++ }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', (_, e) => { statusLines.push(e.text); return { value: undefined } })
   on('ui.toast', () => ({ value: undefined }))
   on('store.set', () => ({ value: undefined }))
   on('tool.call', (_, e) => ({
@@ -268,6 +269,9 @@ test('the overview and band drop fix actions after a passing rerun', async ($, o
   expect(await overview.find({ type: 'Button', key: 'now-here' })).toBe(undefined)
   expect(await overview.find({ type: 'Button', key: 'now-session' })).toBe(undefined)
   expect(await above.find({ type: 'Button', key: 'band-fix' })).toBe(undefined)
+  expect((await overview.find({ type: 'Text', text: /^Fixed$/ }))?.text).toBe('Fixed')
+  expect((await above.find({ type: 'Text', text: /Jest · Fixed/ }))?.text).toContain('Jest · Fixed')
+  expect(statusLines.at(-1)).toContain('Fixed 1 test')
   expect((await overview.find({ type: 'Button', key: 'open-failing' }))?.props.label).toBe('git status; npx jest')
   await above.unmount()
   await overview.unmount()

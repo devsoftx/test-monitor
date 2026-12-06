@@ -84,6 +84,8 @@ export type Run = {
   failures: Failure[]
   /** Test names explicitly reported as passed by the runner. */
   passes?: string[]
+  /** Previously failing tests that this run verified as passing. */
+  fixedCount?: number
   summary?: string
   duration?: string
   exitCode?: number

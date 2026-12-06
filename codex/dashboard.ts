@@ -31,7 +31,7 @@ function presentation(run: CodexRun, now: number) {
     : undefined
   return {
     id: run.id, label: run.label, command: run.command, workspace: run.workspace,
-    project: run.project, branch: run.branch, outcome: run.outcome, counts: run.counts,
+    project: run.project, branch: run.branch, outcome: run.outcome, counts: run.counts, fixedCount: run.fixedCount,
     count: sum(run.counts), startedAt: run.startedAt,
     elapsed: run.duration ?? stopwatch((run.endedAt ?? now) - run.startedAt),
     summary: run.summary ?? (sum(run.counts) ? describe(run.counts) : undefined),

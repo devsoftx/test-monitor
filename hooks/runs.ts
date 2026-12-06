@@ -216,7 +216,7 @@ export function statusOf(r: Run, now: number): Status {
   }
   return r.isFailed
     ? { word: 'Failed', key: 'failed', color: 'error', hex: COLORS.failed, glyph: '✕', icon: 'failed' }
-    : { word: 'Passed', key: 'passed', color: 'success', hex: COLORS.passed, glyph: '✓', icon: 'passed' }
+    : { word: r.fixedCount ? 'Fixed' : 'Passed', key: 'passed', color: 'success', hex: COLORS.passed, glyph: '✓', icon: 'passed' }
 }
 
 /** What a finished run keeps across sessions: no samples, the first failures. */
@@ -321,6 +321,10 @@ export function remainingOf(r: Run, now: number): number | undefined {
   return remaining > 0 ? remaining : undefined
 }
 
+export function fixedSummary(run: Run): string | undefined {
+  if (run.fixedCount) return `Fixed ${fmt(run.fixedCount)} ${run.fixedCount === 1 ? 'test' : 'tests'}`
+}
+
 /**
  * The status line, left of the model's name: plain text with the app's own
  * label before it, so symbols carry what colour cannot. The newest running
@@ -353,6 +357,8 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
     parts.push('Output truncated by RTK')
     if (bad) parts.push(`✕ ${fmt(bad)}`)
   } else {
+    const fixed = fixedSummary(r)
+    if (fixed) parts.push(fixed)
     parts.push(`✓ ${fmt(r.counts.passed)} passed`)
     if (bad) parts.push(`✕ ${fmt(bad)} failed`)
     if (r.counts.skipped) parts.push(`↷ ${fmt(r.counts.skipped)} skipped`)

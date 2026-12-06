@@ -43,6 +43,10 @@ them when none is ticked:
   sent until you send it.
 - **Copy** puts the list on the clipboard.
 
+A successful rerun that verifies a previously reported failure is labeled
+**Fixed**. When a rerun fixes a test and reports another failure, the monitor
+shows the number fixed alongside the failing result.
+
 
 ## Install in Claude Code
 

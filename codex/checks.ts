@@ -45,6 +45,22 @@ test('ignores non-test commands and records a passing Codex hook result', t => {
   assert.equal(run?.counts.passed, 2)
 })
 
+test('a Codex rerun records a verified fix once', t => {
+  const { hook, store } = fixture(t)
+  const original = 'git status --short; pytest -q'
+  const report = 'FAILED tests/test_math.py::test_add\n1 failed, 1 passed in 0.06s'
+  hook('PostToolUse', original, { tool_response: report })
+  hook('PostToolUse', 'pytest -q | tail -20', {
+    tool_use_id: 'call_2', tool_response: '2 passed in 0.04s',
+  })
+  hook('PostToolUse', 'pytest -q', { tool_use_id: 'call_3', tool_response: '2 passed in 0.04s' })
+  const [unchanged, repaired, failed] = store.list()
+  assert.equal(unchanged?.fixedCount, undefined)
+  assert.equal(repaired?.outcome, 'passed')
+  assert.equal(repaired?.fixedCount, 1)
+  assert.equal(failed?.outcome, 'failed')
+})
+
 test('buffered commands share the suite duration across pytest display flags', t => {
   const { hook, store } = fixture(t)
   const seed = 'python -m pytest -q -rfE -p no:cacheprovider tests'

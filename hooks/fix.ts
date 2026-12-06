@@ -1,6 +1,6 @@
 import type { Failure, Run } from '../types'
 import { shorten } from './command'
-import { testName } from './parse'
+import { sum, testName } from './parse'
 import { isWhole } from './runs'
 
 /** One failing test, with the run that saw it fail. */
@@ -15,6 +15,19 @@ export function failingOf(run: Run): Failing[] {
   return run.failures.map(failure => ({ run, failure, key: pickKey(run.id, failure.name) }))
 }
 
+function directoryOf(run: Run): string | undefined {
+  return run.cwd ?? run.commandKey?.split('|', 1)[0]
+}
+
+function failedRun(run: Run): boolean {
+  return run.isFailed || run.counts.failed + run.counts.errored > 0 || Boolean(run.suites?.failed)
+}
+
+function namedPasses(run: Run): Set<string> {
+  const failures = new Set(run.failures.map(failure => testName(run.framework, failure.name)))
+  return new Set(run.passes?.map(name => testName(run.framework, name)).filter(name => !failures.has(name)))
+}
+
 /** Current failures per run, including failures reported only as counts. */
 export function currentFailures(runs: readonly Run[]): Map<string, Failing[]> {
   const settled = new Set<string>()
@@ -22,13 +35,12 @@ export function currentFailures(runs: readonly Run[]): Map<string, Failing[]> {
   const out = new Map<string, Failing[]>()
   for (const run of [...runs].sort((a, b) => b.startedAt - a.startedAt)) {
     if (!run.isDone || run.outputMissing || typeof run.isFailed !== 'boolean') continue
-    const dir = run.cwd ?? run.commandKey?.split('|', 1)[0]
+    const dir = directoryOf(run)
     const scope = JSON.stringify([dir, run.framework])
     const command = run.commandKey ?? JSON.stringify([scope, run.path ?? run.label])
     const knownPasses = dir ? passed.get(scope) ?? new Set<string>() : undefined
     const whole = isWhole(run)
-    const bad = run.counts.failed + run.counts.errored
-    const failed = run.isFailed || bad > 0 || Boolean(run.suites?.failed)
+    const failed = failedRun(run)
 
     if (!settled.has(command)) {
       const remaining = failingOf(run).filter(({ failure }) => !knownPasses?.has(testName(run.framework, failure.name)))
@@ -38,11 +50,7 @@ export function currentFailures(runs: readonly Run[]): Map<string, Failing[]> {
     }
 
     if (whole && knownPasses && run.passes?.length) {
-      const failures = new Set(run.failures.map(failure => testName(run.framework, failure.name)))
-      for (const name of run.passes) {
-        const test = testName(run.framework, name)
-        if (!failures.has(test)) knownPasses.add(test)
-      }
+      for (const name of namedPasses(run)) knownPasses.add(name)
       passed.set(scope, knownPasses)
     }
   }
@@ -51,6 +59,32 @@ export function currentFailures(runs: readonly Run[]): Map<string, Failing[]> {
 
 export function failingNow(runs: readonly Run[]): Failing[] {
   return [...currentFailures(runs).values()].flat()
+}
+
+/** How many currently failing tests this completed run verified as passing. */
+export function countFixedTests(run: Run, earlier: readonly Run[]): number {
+  const directory = directoryOf(run)
+  if (!directory || !isWhole(run) || !run.counts.passed) return 0
+  const prior = earlier.filter(old => old.startedAt < run.startedAt && old.framework === run.framework && directoryOf(old) === directory)
+  const unresolved = currentFailures(prior)
+  const passed = namedPasses(run)
+  const clean = Boolean(run.commandKey && !failedRun(run) && !run.failures.length && !run.counts.skipped)
+  const fixed = new Set<string>()
+  let countFromSummary = 0
+  for (const old of prior) {
+    const failures = unresolved.get(old.id)
+    if (!failures) continue
+    const sameSuitePassed = clean && run.commandKey === old.commandKey &&
+      run.counts.passed >= sum(old.counts) - old.counts.skipped
+    if (sameSuitePassed && !old.failures.length) {
+      countFromSummary = Math.max(countFromSummary, old.counts.failed + old.counts.errored)
+    }
+    for (const { failure } of failures) {
+      const name = testName(run.framework, failure.name)
+      if (sameSuitePassed || passed.has(name)) fixed.add(name)
+    }
+  }
+  return Math.min(run.counts.passed, Math.max(fixed.size, countFromSummary))
 }
 
 function lines(items: readonly Failing[]): string {

@@ -23,8 +23,9 @@ function element(tag, text, className) {
   return node
 }
 
-function badge(outcome) {
-  return element('span', outcomeLabel[outcome], `badge ${outcome}`)
+function badge(run) {
+  const label = run.outcome === 'passed' && run.fixedCount ? 'Fixed' : outcomeLabel[run.outcome]
+  return element('span', label, `badge ${run.outcome}`)
 }
 
 function status(message = '') {
@@ -49,11 +50,12 @@ function countSummary(run) {
     `${numbers.format(passed)} passed`,
     failed || errored ? `${numbers.format(failed + errored)} failed` : '',
     skipped ? `${numbers.format(skipped)} skipped` : '',
+    run.fixedCount ? `${numbers.format(run.fixedCount)} fixed` : '',
   ].filter(Boolean).join(', ')
 }
 
 function showLive(run) {
-  const key = JSON.stringify(run && [run.id, run.counts, run.fraction, run.chart, run.outcome, run.outputNotice])
+  const key = JSON.stringify(run && [run.id, run.counts, run.fraction, run.chart, run.outcome, run.outputNotice, run.fixedCount])
   if (key === liveKey) return
   liveKey = key
   byId('passed').textContent = numbers.format(run?.counts.passed ?? 0)
@@ -69,6 +71,7 @@ function showLive(run) {
   const title = element('code', run.label, 'command-chip')
   title.title = run.command ?? run.label
   command.replaceChildren(title)
+  if (run.fixedCount) command.append(badge(run), element('p', `${numbers.format(run.fixedCount)} fixed`, 'muted'))
   if (run.fraction != null && run.outcome === 'running') {
     const progress = document.createElement('progress')
     progress.max = 1
@@ -117,7 +120,7 @@ function selectRun(id) {
 }
 
 function showRows(displayed) {
-  const key = JSON.stringify([selectedId, displayed.map(run => [run.id, run.label, run.workspace, run.branch, run.outcome, run.count, run.counts])])
+  const key = JSON.stringify([selectedId, displayed.map(run => [run.id, run.label, run.workspace, run.branch, run.outcome, run.count, run.counts, run.fixedCount])])
   if (key === tableKey) return
   tableKey = key
   const tbody = byId('runs')
@@ -144,7 +147,7 @@ function showRows(displayed) {
     const workspace = row.insertCell()
     workspace.textContent = run.project ?? run.workspace
     workspace.title = run.workspace
-    row.insertCell().append(badge(run.outcome))
+    row.insertCell().append(badge(run))
     const count = row.insertCell()
     count.className = 'number'
     count.title = countSummary(run)
@@ -168,7 +171,7 @@ async function fix(run, action) {
 }
 
 function showDetail(run) {
-  const key = JSON.stringify(run && [run.id, run.outcome, run.counts, run.summary, run.failures, run.outputNotice])
+  const key = JSON.stringify(run && [run.id, run.outcome, run.counts, run.summary, run.failures, run.outputNotice, run.fixedCount])
   if (key === detailKey) {
     const elapsed = byId('run-elapsed')
     if (elapsed && run) elapsed.textContent = run.elapsed
@@ -187,7 +190,7 @@ function showDetail(run) {
   const fields = [
     ['Command', element('code', run.command ?? run.label)],
     ['Workspace', [run.project ?? run.workspace, run.branch].filter(Boolean).join(' · ')],
-    ['Status', badge(run.outcome)],
+    ['Status', badge(run)],
     ['Tests', run.count ? `${numbers.format(run.count)} (${countSummary(run)})` : (run.summary ?? run.outputNotice ?? 'Awaiting results')],
     ['Started', date.format(run.startedAt)],
     ['Duration', elapsed],
