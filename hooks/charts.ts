@@ -308,7 +308,7 @@ function compactCount(n: number): string {
  * beside a thousand passes lie flat on the floor, and the failures are what
  * the person watching the agents looks for.
  */
-export function liveLines(points: readonly LivePoint[], total?: number, width = LIVE_SIZE.width, height = LIVE_SIZE.height): string {
+export function liveLines(points: readonly LivePoint[], total?: number, width: number = LIVE_SIZE.width, height: number = LIVE_SIZE.height): string {
   const left = 34
   const right = 46
   const top = 10

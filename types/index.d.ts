@@ -32,6 +32,13 @@ export type Run = {
   command?: string
   /** The file followed; absent for a command whose output arrived whole. */
   path?: string
+  /** The engine's own capture for a background Bash task. */
+  backgroundOutputPath?: string
+  backgroundTaskId?: string
+  /** An explicit redirect could not be resolved or read. */
+  logUnavailable?: true
+  /** The run ended without a readable test result. */
+  outputMissing?: true
   /** The runner, as `parse.ts` names it (`pytest`, `jest`, `go`...). */
   framework: string
   frameworkLabel: string
@@ -50,6 +57,10 @@ export type Run = {
   commandKey?: string
   /** How many tests the last finished run of the same command counted: the base of an early estimate. */
   expectedTotal?: number
+  /** Duration of a previous whole run of the same suite, for an elapsed-time estimate. */
+  expectedDurationMs?: number
+  /** The pipeline stage that holds or reduces the output the monitor sees. */
+  bufferedBy?: string
   startedAt: number
   /** When the mod last looked. */
   checkedAt: number

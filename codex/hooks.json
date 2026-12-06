@@ -1,0 +1,21 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook", "timeout": 10 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook", "timeout": 10 }]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook" }]
+      }
+    ]
+  }
+}

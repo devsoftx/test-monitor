@@ -22,7 +22,7 @@ export function failingNow(runs: readonly Run[]): Failing[] {
   const seen = new Set<string>()
   const out: Failing[] = []
   for (const run of [...runs].sort((a, b) => b.startedAt - a.startedAt)) {
-    if (!run.isDone) continue
+    if (!run.isDone || run.outputMissing || typeof run.isFailed !== 'boolean') continue
     const command = run.command ?? run.path ?? run.label
     if (seen.has(command)) continue
     seen.add(command)
