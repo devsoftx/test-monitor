@@ -50,6 +50,23 @@ test('with no run yet the overview says what it waits for', async $ => {
   await ui.unmount()
 })
 
+test('the overview and run detail show the installed plugin version', async ($, on) => {
+  engine(on, JEST_OUTPUT)
+  const reads: string[] = []
+  on('fs.read', (_, event) => {
+    reads.push(event.path)
+    return { value: '{"version":"12.34.56"}' }
+  })
+  const ui = await $.ui.mount({ ...pane(80), surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^v12\.34\.56$/ }))?.text).toBe('v12.34.56')
+  await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'version_test' })
+  await ui.press({ key: 'open-version_test' })
+  expect((await ui.find({ type: 'Text', text: /^v12\.34\.56$/ }))?.text).toBe('v12.34.56')
+  expect(reads).toHaveLength(1)
+  expect(reads[0]).toMatch(/\/\.claude-plugin\/plugin\.json$/)
+  await ui.unmount()
+})
+
 test('a test command an agent runs lands in the overview with its agent, repository and status', async ($, on) => {
   engine(on, JEST_OUTPUT)
   await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'toolu_1' })

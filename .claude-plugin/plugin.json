@@ -1,6 +1,6 @@
 {
   "name": "test-monitor",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Test Monitor: watch every test run your AI agents start, live, for 30 runners across a dozen languages, UI and end-to-end runners included, and send failing tests to a new session to fix",
   "author": {
     "name": "devsoftx",
