@@ -1,0 +1,67 @@
+name: Claude plugin
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      CLAUDE_CODE_VERSION: '2.1.337'
+      DISABLE_AUTOUPDATER: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_CODE_VERSION"
+          printf '%s\n' "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build Claude plugin ZIP
+        id: package
+        run: |
+          version="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' < .claude-plugin/plugin.json)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid plugin version in .claude-plugin/plugin.json" >&2
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/test-monitor-claude-$version.zip"
+          git archive --format=zip --output="$archive" HEAD .claude-plugin/plugin.json hooks types LICENSE README.md
+
+          manifests="$(unzip -Z1 "$archive" | awk -F/ '$NF == "plugin.json"')"
+          if [[ "$manifests" != '.claude-plugin/plugin.json' ]]; then
+            echo "Claude upload ZIP must contain exactly one manifest at .claude-plugin/plugin.json" >&2
+            exit 1
+          fi
+
+          plugin_dir="$(mktemp -d "$RUNNER_TEMP/test-monitor-claude.XXXXXX")"
+          unzip -q "$archive" -d "$plugin_dir"
+          printf 'archive=%s\nplugin_dir=%s\n' "$archive" "$plugin_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Validate and test the packaged plugin
+        env:
+          PLUGIN_DIR: ${{ steps.package.outputs.plugin_dir }}
+        run: |
+          claude --version
+          claude plugin validate "$PLUGIN_DIR"
+          claude plugin test "$PLUGIN_DIR"
+
+      - name: Upload Claude plugin ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
