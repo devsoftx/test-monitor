@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { findTestCommand, resolvePath } from './command'
+import { findTestCommand, resolvePath, shorten, suiteKey } from './command'
+import { expandShellWord, shellWord, splitShell } from './shell'
 
 test('a redirected run is followed through its log, wherever the command cd-ed', async () => {
   expect(
@@ -116,4 +117,50 @@ test('RTK proxy keeps the test command identity', async () => {
   const run = findTestCommand(command, '/repo')
   expect(run?.key).toBe('/repo|npx vitest run test/sbx.test.ts')
   expect(findTestCommand(`rtk proxy ${command} 2>&1 | head -40`, '/repo')?.key).toBe(run?.key)
+})
+
+test('wrapper options consume their values before looking for a runner', async () => {
+  for (const raw of [
+    'sudo -u runner env --unset CACHE nice -n 2 stdbuf -o L npx --package vitest -- vitest run',
+    'bunx -p vitest vitest run', 'uv run -- pytest', 'npm exec -- jest', 'pnpm dlx vitest run',
+  ]) {
+    expect(findTestCommand(raw, '/repo')?.segment).toBe(raw)
+  }
+  expect(findTestCommand('command -v pytest', '/repo')).toBe(undefined)
+  expect(findTestCommand('command -V jest', '/repo')).toBe(undefined)
+  expect(findTestCommand('echo "pytest -q"', '/repo')).toBe(undefined)
+  expect(findTestCommand('pytest | tee', '/repo')?.path).toBe(undefined)
+  expect(findTestCommand('pytest | tail -f', '/repo')?.bufferedBy).toBe(undefined)
+  expect(findTestCommand('pytest | rg --count-matches passing', '/repo')?.bufferedBy).toBe('| rg --count-matches passing')
+})
+
+test('shell escapes, comments and substitutions stay within their words', async () => {
+  const string = 'echo $(echo (one)) "two\\\" words" # follows to new line\npytest \\' + '\n' + ' -q |& tee here.log'
+  expect(splitShell(string).map(s => [s.words[0], s.separator])).toEqual([['echo', '\n'], ['pytest', '|&'], ['tee', '']])
+  expect(splitShell('echo yes # skip the rest').map(s => s.words)).toEqual([['echo', 'yes']])
+  expect(splitShell(';; echo x && ;').map(s => s.words)).toEqual([['echo', 'x']])
+  expect(shellWord('"hi\\\" world"')).toBe('hi" world')
+  expect(shellWord('one\\' + '\n' + 'two')).toBe('onetwo')
+  expect(expandShellWord('$NAME', new Map([['NAME', 'has space']]))).toBe(undefined)
+  expect(expandShellWord('"$NAME"', new Map([['NAME', 'has space']]))).toBe('has space')
+  expect(expandShellWord('x?', new Map())).toBe(undefined)
+  expect(expandShellWord('"open', new Map())).toBe(undefined)
+  expect(splitShell('echo "unclosed | pytest').map(s => s.words)).toEqual([['echo', '"unclosed | pytest']])
+})
+
+test('unknown changes of directory do not produce invented relative log paths', async () => {
+  expect(resolvePath('/repo', '~/log')).toBe('~/log')
+  expect(resolvePath('/repo', '~/../logs', '/home/me')).toBe('/home/logs')
+  expect(findTestCommand('cd "$UNKNOWN"; pytest > local.log', '/repo')?.logUnavailable).toBe(true)
+  expect(findTestCommand('cd "$UNKNOWN"; cd /known; pytest > local.log', '/repo')?.path).toBe('/known/local.log')
+  expect(findTestCommand('cd "$UNKNOWN"; pytest > ~/test.log', '/repo', '/home/me')?.path).toBe('/home/me/test.log')
+  expect(findTestCommand('export -n LOG=before; export LOG=$(mktemp); pytest > "$LOG"', '/repo')?.logUnavailable).toBe(true)
+})
+
+test('history keys ignore display options but retain actual test selection', async () => {
+  const full = suiteKey({ dir: '/repo', segment: 'pytest ./tests --ignore=one --ignore-glob two -pno:cacheprovider --color=yes' })
+  expect(full).toBe(suiteKey({ dir: '/repo/.claude/worktrees/topic', segment: 'pytest tests -p=no:cacheprovider -q' }))
+  expect(full).not.toBe(suiteKey({ dir: '/repo', segment: 'pytest other' }))
+  expect(suiteKey({ dir: '/repo', segment: 'echo ready' })).toBe(undefined)
+  expect(shorten('a   b\ncccc', 5)).toBe('a b …')
 })

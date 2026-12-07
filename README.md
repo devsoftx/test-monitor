@@ -154,10 +154,24 @@ claude --plugin-dir .      # a session with the mod loaded from this folder
 npm --prefix codex test    # runs the Codex adapter tests
 ```
 
+Install the development dependencies with `npm ci`, then run
+`npm run test:coverage`. It runs the native Claude mod tests and Codex tests
+against instrumented copies of the source and writes JSON and LCOV reports to
+`coverage/`. The command requires 100% line coverage in every source file.
+`npm run test:coverage:strict` also requires 100% statement, function, and
+branch coverage.
+
+Run `npm run test:e2e` with Node.js 24.12 or later and Claude Code on your
+PATH to exercise the plugin through real Bash tool calls. The test uses an
+isolated Claude profile and a local model endpoint, so it runs without a
+Claude account or API key. It checks quoted commands, a confirmed test fix,
+and two overlapping background runs in one session.
+
 The [Claude plugin workflow](https://github.com/devsoftx/test-monitor/actions/workflows/claude-plugin.yml)
 runs on pull requests and pushes to `main`, and can also be run manually.
 Download `test-monitor-claude-<version>.zip` from a successful run's artifacts
-to upload it to Claude. The workflow validates and tests the contents of that ZIP.
+to upload it to Claude. The workflow validates the extracted ZIP and runs the
+native tests and the end-to-end test against it before upload.
 
 ## License
 

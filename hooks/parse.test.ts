@@ -803,3 +803,94 @@ test('output RTK cut short is marked truncated: its head is not the whole run', 
   expect(p.summary).toBe(undefined)
   expect(parseLog(log(' Test Files  2 passed (2)', '      Tests  74 passed (74)'), 'npx vitest run').isTruncated).toBe(undefined)
 })
+
+test('pytest xdist progress and empty selections are distinct results', async () => {
+  const live = parseLog(log('collected 5 items / 2 deselected / 3 selected', '3 workers [3 items]',
+    '[gw0] [ 33%] PASSED test_app.py::test_x', '[gw1] [ 67%] ERROR test_app.py::test_y',
+    '[gw2] [100%] SKIPPED test_app.py::test_z'), 'pytest -n 3')
+  expect(live).toMatchObject({ total: 3, fraction: 1, counts: { passed: 1, failed: 0, errored: 1, skipped: 1 } })
+  expect(live.passes).toEqual(['test_app.py::test_x'])
+  expect(parseLog('Pytest: no matching result', 'pytest').summary).toBe(undefined)
+  expect(parseLog('no tests ran in 0.01s', 'pytest')).toMatchObject({ isDone: true, summary: 'no tests ran', duration: '0.01s' })
+})
+
+test('unittest and Jest report setup failures separately from passing tests', async () => {
+  const python = parseLog(log('.FEs', 'ERROR: test_reads (test_app.App)', 'Ran 4 tests in 0.100s',
+    'FAILED (failures=1, errors=1, skipped=1)'), 'python -m unittest')
+  expect(python).toMatchObject({ isDone: true, counts: { passed: 1, failed: 1, errored: 1, skipped: 1 } })
+  expect(python.failures.map(f => f.name)).toEqual(['test_reads (test_app.App)'])
+  const js = parseLog(log('FAIL test/broken.test.js', '  ● Test suite failed to run', '  ○ skipped later',
+    '  ✎ todo another case', 'Test Suites: 1 failed, 1 of 3 total'), 'jest')
+  expect(js.suites).toMatchObject({ failed: 1, total: 3 })
+  expect(js.counts).toMatchObject({ errored: 1, skipped: 2 })
+  expect(js.failures[0]).toMatchObject({ name: 'test/broken.test.js', message: 'Test suite failed to run' })
+})
+
+test('TAP and Go cleanly classify skips, package errors and terminal failures', async () => {
+  const tap = parseLog(log('1..3', 'ok 1', 'not ok 2 - flaky # TODO', 'not ok 3 - broken',
+    '# tests 3', '# pass 1', '# fail 1', '# skipped 1', '# duration_ms 1234', 'Files=1, Tests=3, Result: FAIL', 'Result: FAIL'), 'prove')
+  expect(tap).toMatchObject({ isDone: true, isFailed: true, total: 3, duration: '1.2s', counts: { passed: 1, failed: 1, skipped: 1 } })
+  const go = parseLog(log('{"Action":"run",bad}', '{"Action":"skip","Test":"TestOptional"}', '{"Action":"fail","Package":"example/p"}',
+    'PASS TestA (0.02s)', 'FAIL TestB (0.01s)', 'SKIP TestC (0.00s)', 'FAIL example/build [build failed]', 'DONE 5 tests, 1 failed, 2 skipped, 1 error in 0.03s'), 'gotestsum')
+  expect(go).toMatchObject({ isDone: true, total: 5, counts: { passed: 1, failed: 1, errored: 1, skipped: 2 } })
+  expect(go.failures).toContainEqual({ name: 'example/build', message: 'build failed' })
+})
+
+test('nextest, Gradle instrumentation and the new dotnet summary report errors and totals', async () => {
+  const rust = parseLog(log('    Starting 3 tests across 1 binary', '        PASS [ 0.100s] suite::works',
+    '     SIGSEGV [ 0.100s] suite::crashes', '     SKIP [ 0.100s] suite::disabled',
+    '     Summary [ 0.200s] 3 tests run: 1 passed, 1 error, 1 skipped', 'error: test failed'), 'cargo nextest run')
+  expect(rust).toMatchObject({ isDone: true, isFailed: true, total: 3, counts: { passed: 1, failed: 0, skipped: 1, errored: 1 } })
+  const gradle = parseLog(log('Starting 4 tests on device', 'Tests on device failed: 2 of 4', 'BUILD FAILED'), './gradlew connectedAndroidTest')
+  expect(gradle).toMatchObject({ isDone: true, isFailed: true, total: 4, counts: { passed: 2, failed: 2 } })
+  const dotnet = parseLog(log('Total tests: 3', '  Passed: 1', '  Failed: 1', '  Skipped: 1',
+    'Test Run Failed.', 'Test summary: total: 3, failed: 1, succeeded: 1, skipped: 1, duration: 1s'), 'dotnet test')
+  expect(dotnet).toMatchObject({ isDone: true, isFailed: true, total: 3, duration: '1s', counts: { passed: 1, failed: 1, skipped: 1 } })
+})
+
+test('PHP and browser runner variants report named failures and partial counts', async () => {
+  expect(parseLog('OK (3 tests, 7 assertions)', 'phpunit')).toMatchObject({ isDone: true, total: 3, counts: { passed: 3 } })
+  const pest = parseLog(log('  ✓ works 1ms', '  FAILED  Example > breaks', '  Tests: 1 passed, 1 failed (3 assertions)', '  Duration: 2s'), 'pest')
+  expect(pest).toMatchObject({ isDone: true, counts: { passed: 1, failed: 1 }, failures: [{ name: 'Example > breaks' }] })
+  const playwright = parseLog(log('Running 4 tests using 1 worker', '[1/4] [chromium] › suite.spec.ts › start', '·F°',
+    '  ✓ 4 suite.spec.ts › done (10ms)', '    [chromium] › suite.spec.ts › broken ───'), 'playwright test')
+  expect(playwright).toMatchObject({ total: 4, current: 'suite.spec.ts › done', counts: { passed: 2, failed: 1, skipped: 1 } })
+  const wdio = parseLog(log('[0-0] 3 passing (1s)', '[0-0] 1 failing', '[0-0] 2 pending', 'Spec Files: 1 failed, 1 total (100% completed) in 1s'), 'wdio')
+  expect(wdio).toMatchObject({ isDone: true, counts: { passed: 3, failed: 1, skipped: 2 } })
+})
+
+test('native runner output includes Swift issues and C++ file locations', async () => {
+  const swift = parseLog(log('✘ Test writes recorded an issue at AppTests.swift:6: Permission denied',
+    '✔ Test reads passed after 0.1 seconds', '✘ Test writes failed after 0.1 seconds',
+    '✘ Test run with 2 tests failed after 0.2 seconds'), 'swift test')
+  expect(swift).toMatchObject({ isDone: true, isFailed: true, total: 2, duration: '0.2s' })
+  expect(swift.failures[0]?.name).toBe('writes')
+  const catch2 = parseLog(log('app.cpp:13: FAILED:', 'test cases: 2 | 1 passed | 1 failed'), undefined, 'catch2')
+  expect(catch2.failures).toEqual([{ name: 'app.cpp:13', where: 'app.cpp:13' }])
+  expect(parseLog('All tests passed (2 assertions in 1 test case)', undefined, 'catch2').counts.passed).toBe(1)
+})
+
+test('Cypress spec boxes report totals even before their final table', async () => {
+  const p = parseLog(log('Running: login.cy.ts (1 of 2)', '│ Passing: 2 │', '│ Failing: 1 │', '│ Pending: 1 │',
+    'Running: profile.cy.ts (2 of 2)', '│ Passing: 3 │', '│ Failing: 0 │', '│ Skipped: 1 │'), 'cypress run')
+  expect(p).toMatchObject({ counts: { passed: 5, failed: 1, skipped: 2 }, suites: { passed: 1, failed: 1, total: 2 } })
+})
+
+test('Lua failures and Zig success-only summaries report the runner’s results', async () => {
+  const lua = parseLog(log('Failure → app_spec.lua @ 7', '0 successes / 1 failure / 0 errors / 0 pending'), 'busted')
+  expect(lua.failures).toEqual([{ name: 'app_spec.lua:7', where: 'app_spec.lua:7' }])
+  expect(parseLog('All 3 tests passed.', 'zig test')).toMatchObject({ isDone: true, counts: { passed: 3 } })
+  expect(parseLog('3/5 tests passed; 1 skipped; 1 failed', 'zig test')).toMatchObject({ isDone: true, total: 5, counts: { passed: 3, skipped: 1, failed: 1 } })
+})
+
+test('Julia classifies Error and Broken columns and ignores a row without a header', async () => {
+  const result = parseLog(log('stray | 1 2 3 4', 'Test Summary: | Pass Fail Error Broken Total Time', 'cases | 2 1 1 3 7 0.7s'), undefined, 'julia')
+  expect(result).toMatchObject({ isDone: true, summary: 'cases', counts: { passed: 2, failed: 1, skipped: 3, errored: 1 } })
+})
+
+test('a large failing suite caps named failures while retaining its reported count', async () => {
+  const logs = Array.from({ length: 525 }, (_, i) => `FAILED tests/test_codes.py::test_result[${i}]`)
+  const result = parseLog(log(...logs, '525 failed in 1.00s'), 'pytest')
+  expect(result.counts.failed).toBe(525)
+  expect(result.failures).toHaveLength(500)
+})

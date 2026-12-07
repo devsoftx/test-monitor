@@ -19,6 +19,9 @@ export const MISSING_LOG_MS = 5 * 60_000
 // fs.read takes 4 MiB at most; a longer log is read as its first and last halves.
 const WHOLE = 4 * 1024 * 1024
 const HALF = 2 * 1024 * 1024
+// Claude can leave the task's terminal marker in the capture without a notification.
+const KILLED_TASK = /(?:^|\n)\[killed\]\s*$/
+const TASK_TAIL_BYTES = 32
 
 export function newRun(id: string, label: string, now: number, more: Partial<Run> = {}): Run {
   return {
@@ -114,6 +117,13 @@ export function finishMissing(run: Run, now: number): Run {
   }
 }
 
+function finishTask(run: Run, now: number, interrupted: boolean): Run {
+  return {
+    ...run, isDone: true, isLive: false, checkedAt: now, endedAt: now,
+    isInterrupted: run.isInterrupted || interrupted,
+  }
+}
+
 export function missingLogExpired(run: Run, now: number): boolean {
   const grace = Math.max(run.bufferedBy ? 30 * 60_000 : MISSING_LOG_MS, (run.expectedDurationMs ?? 0) * 2)
   return !run.isLive && Boolean(run.path || run.isBackground || run.logUnavailable) &&
@@ -128,14 +138,21 @@ export async function follow($: EngineInterface, run: Run, now: number, taskEnde
       const result = await follow($, { ...run, path: fallback, logUnavailable: true }, now, true, taskInterrupted)
       if (!result.outputMissing) return result
     }
-    return finishMissing(run, now)
+    return taskInterrupted ? finishTask(run, now, true) : finishMissing(run, now)
   }
   const stat = run.path ? await $.fs.stat(run.path).catch(() => undefined) : undefined
   if (!run.path || !stat || stat.kind !== 'file' || stat.size === 0) {
     return taskEnded || missingLogExpired(run, now) ? unavailable() : { ...run, checkedAt: now }
   }
   const isRestart = stat.size < run.size
+  const isTaskCapture = run.path === run.backgroundOutputPath
   if (!taskEnded && !isRestart && stat.size === run.size) {
+    // A capture already seen by an earlier mod version can still contain the marker.
+    if (isTaskCapture && (stat.size <= TASK_TAIL_BYTES || hasQuietLog(run, now))) {
+      const length = Math.min(stat.size, TASK_TAIL_BYTES)
+      const tail = await $.fs.read(run.path, { offset: stat.size - length, length }).catch(() => '')
+      if (KILLED_TASK.test(tail)) return finishTask(run, now, true)
+    }
     if (!sum(run.counts) && !run.failures.length && !run.summary && missingLogExpired(run, now)) return unavailable()
     const isQuietEnd = !run.isLive && now - run.lastOutputAt > QUIET_MS && (run.fraction ?? 0) >= 1
     if (isQuietEnd) return { ...run, isDone: true, endedAt: now, checkedAt: now }
@@ -146,16 +163,13 @@ export async function follow($: EngineInterface, run: Run, now: number, taskEnde
     : run
   const text = await readLog($, run.path, stat.size).catch(() => '')
   const parsed = parseLog(text, run.command, run.framework)
-  if (!hasTestOutput(parsed) && (taskEnded || parsed.isDone || missingLogExpired(run, now))) {
-    return unavailable()
+  const killed = isTaskCapture && KILLED_TASK.test(text)
+  if (!hasTestOutput(parsed) && (killed || taskEnded || parsed.isDone || missingLogExpired(run, now))) {
+    return killed || parsed.isInterrupted ? finishTask(base, now, true) : unavailable()
   }
   if (!text.trim()) return { ...run, checkedAt: now }
   const next = absorb(base, parsed, now, stat.size, stat.mtimeMs)
-  if (!taskEnded) return next
-  return {
-    ...next, isDone: true, isLive: false, endedAt: now,
-    isInterrupted: next.isInterrupted || taskInterrupted,
-  }
+  return killed || taskEnded ? finishTask(next, now, killed || taskInterrupted) : next
 }
 
 /** Who ran a run and where: kept when its log starts over. */

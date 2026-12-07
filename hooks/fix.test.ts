@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Run } from '../types'
 import { findTestCommand } from './command'
-import { countFixedTests, failingNow } from './fix'
+import { countFixedTests, failingNow, failingOf, newSessionPrompt } from './fix'
 import { parseLog } from './parse'
 import { absorb, newRun } from './runs'
 
@@ -93,4 +93,13 @@ test('skipped, reduced, truncated and interrupted results never imply a fix', as
   const rerun = finished(command, passed, 20)
   expect(countFixedTests({ ...rerun, isInterrupted: true }, [first])).toBe(0)
   expect(countFixedTests({ ...rerun, isTruncated: true }, [first])).toBe(0)
+})
+
+test('a multi-test fix prompt includes each source without inventing missing metadata', async () => {
+  const first = { ...initial(), project: 'repo', command: undefined, cwd: undefined, agentLabel: 'Reviewer' }
+  const second = { ...initial(), id: 'other', failures: [{ name: 'check network', where: 'network.test.ts:8', message: 'timed out' }] }
+  const prompt = newSessionPrompt([...failingOf(first), ...failingOf(second)])
+  expect(prompt).toContain('these 2 failing tests')
+  expect(prompt).toContain('Vitest in repo, run by Reviewer')
+  expect(prompt).toContain('check network (network.test.ts:8): timed out')
 })
