@@ -45,6 +45,12 @@ const HISTORY_MAX = 300
 // Other sessions' finished runs land in the store; look for new ones this often.
 const HISTORY_EVERY_MS = 60_000
 
+async function openPane($: EngineInterface) {
+  const [surface] = await $.session.surfaces()
+  // Let the terminal's background show through the dock, including its empty rows.
+  return $.ui.open({ id: PANE, title: TITLE, ...(surface === 'terminal' ? { backgroundColor: 'transparent' } : {}) })
+}
+
 // Change a tag when its value's fields change incompatibly: a stored value
 // outlives a reload. Fields added as optional keep the tag.
 const runs = atom({ plugin: 'test-monitor', key: 'runs' } as const, [] as Run[], { shape: 'runs-1' })
@@ -233,7 +239,7 @@ export const register: Register = on => {
     }
     void tick()
     $.clock.every(TICK_MS, () => void tick())
-    if ((await read($, runs)).length > 0) void $.ui.open({ id: PANE, title: TITLE })
+    if ((await read($, runs)).length > 0) void openPane($)
 
     return next(e)
   })
@@ -287,7 +293,7 @@ export const register: Register = on => {
         ...(found.logUnavailable ? { logUnavailable: true } : {}),
       }),
     )
-    void $.ui.open({ id: PANE, title: TITLE })
+    void openPane($)
 
     const drop = () => commit($, list => list.filter(r => r.id !== id))
     const ran = await next(e).catch(async error => { await drop(); throw error })
@@ -353,11 +359,11 @@ export const register: Register = on => {
       const now = await $.clock.now()
       await upsert($, newRun(`file:${path}`, basename(path), now, { path, agentLabel: 'You' }))
       await update($, active, () => `file:${path}`)
-      await $.ui.open({ id: PANE, title: TITLE })
+      await openPane($)
       return { text: `Following ${path}.` }
     }
     await update($, active, () => '')
-    await $.ui.open({ id: PANE, title: TITLE })
+    await openPane($)
     return { text: 'Test Monitor opened.' }
   })
 
@@ -387,7 +393,7 @@ export const register: Register = on => {
     const failing = failures?.get(r.id) ?? []
     const openRun = async () => {
       await update($, active, () => r.id)
-      await $.ui.open({ id: PANE, title: TITLE })
+      await openPane($)
     }
 
     return (
@@ -445,7 +451,8 @@ export const register: Register = on => {
       })
       .catch(() => undefined))
     // The terminal draws no Svg (its table may still name one): it gets glyphs and character bars.
-    const Svg = e.surface !== 'terminal' && 'Svg' in ui ? ui.Svg : undefined
+    const isTerminal = e.surface === 'terminal'
+    const Svg = !isTerminal && 'Svg' in ui ? ui.Svg : undefined
     const session = await read($, runs)
     const stored = await read($, history)
     const f = await read($, filter)
@@ -1059,7 +1066,7 @@ export const register: Register = on => {
         )}
 
         <Box flexDirection="column" gap="sm">
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" backgroundColor="subtle" paddingX="sm" paddingY="xs">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" backgroundColor={isTerminal ? undefined : 'subtle'} paddingX="sm" paddingY="xs">
             <Box flexDirection="row" gap="xs" alignItems="center">
               {picture(metaIcon('calendar', 14), 'span', 14)}
               <Text weight="semibold">{`${words.title}: ${fmt(shown.length)} ${shown.length === 1 ? 'run' : 'runs'}`}</Text>
