@@ -24,6 +24,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
       - name: Install Claude Code
         run: |
           curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_CODE_VERSION"
@@ -58,6 +62,11 @@ jobs:
           claude --version
           claude plugin validate "$PLUGIN_DIR"
           claude plugin test "$PLUGIN_DIR"
+
+      - name: Run Claude Code end-to-end test
+        env:
+          TEST_MONITOR_PLUGIN_DIR: ${{ steps.package.outputs.plugin_dir }}
+        run: npm run test:e2e
 
       - name: Upload Claude plugin ZIP
         uses: actions/upload-artifact@v7

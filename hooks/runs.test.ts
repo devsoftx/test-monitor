@@ -3,7 +3,8 @@ import { expect, test } from 'claude-code/testing'
 import type { Run } from '../types'
 import { findTestCommand } from './command'
 import { parseLog } from './parse'
-import { absorb, compactRun, expectedDuration, expectedTotal, follow, MISSING_LOG_MS, newRun, outputNotice, progressOf, statusLine, statusOf } from './runs'
+import { absorb, compactRun, expectedDuration, expectedTotal, failureReport, follow, headline, inWindow, isRun, matches,
+  MISSING_LOG_MS, newRun, outputNotice, progressOf, QUIET_MS, readLog, remainingOf, statusLine, statusOf } from './runs'
 import type { EngineInterface } from 'claude-code'
 
 const NOW = 10_000_000
@@ -118,6 +119,46 @@ test('background completion checks the captured output before giving up on a mis
   expect(statusLine([done], NOW + 1000)).toContain('Redirected log could not be found')
 })
 
+test('a killed Claude capture settles a buffered run with no counts', async () => {
+  const path = '/tmp/claude-task.output'
+  const text = '\n[killed]\n'
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
+    read: async () => text,
+  } } as unknown as EngineInterface
+  const waiting = run({ path, backgroundOutputPath: path, isBackground: true, bufferedBy: '| tail -3' })
+  for (const size of [0, text.length]) {
+    const ended = await follow(engine, { ...waiting, size }, NOW)
+    expect(ended).toMatchObject({ isDone: true, isInterrupted: true, endedAt: NOW })
+    expect(ended.outputMissing).toBe(undefined)
+    expect(statusOf(ended, NOW).word).toBe('Interrupted')
+    expect(outputNotice(ended, NOW)).toBe(undefined)
+  }
+})
+
+test('a killed Claude capture keeps counts already written, and only its final marker ends the run', async () => {
+  const path = '/tmp/claude-task.output'
+  let text = '[killed]\ntests/test_host.py .F [ 50%]\n'
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
+    read: async () => text,
+  } } as unknown as EngineInterface
+  const waiting = run({ path, backgroundOutputPath: path, isBackground: true })
+  expect((await follow(engine, waiting, NOW)).isDone).toBe(false)
+  text += '\n[killed]\n'
+  expect((await follow(engine, { ...waiting, backgroundOutputPath: '/tmp/other.output' }, NOW)).isDone).toBe(false)
+  const ended = await follow(engine, waiting, NOW)
+  expect(ended).toMatchObject({ isDone: true, isInterrupted: true, counts: { passed: 1, failed: 1 } })
+})
+
+test('a killed task notification settles a task whose log never appeared', async () => {
+  const engine = { fs: { stat: async () => undefined } } as unknown as EngineInterface
+  const waiting = run({ path: '/tmp/task.output', isBackground: true })
+  const ended = await follow(engine, waiting, NOW, true, true)
+  expect(ended).toMatchObject({ isDone: true, isInterrupted: true, endedAt: NOW })
+  expect(ended.outputMissing).toBe(undefined)
+})
+
 test('a file created near the end of the grace period is still read', async () => {
   let text = ''
   let exists = false
@@ -147,4 +188,97 @@ test('a run RTK cut short says so, and history keeps no passing names', async ()
   expect(outputNotice(r, NOW)).toContain('RTK')
   expect(outputNotice({ ...r, isTruncated: undefined }, NOW)).toBe(undefined)
   expect('passes' in compactRun(r)).toBe(false)
+})
+
+test('large captures retain the beginning and the complete lines at the end', async () => {
+  const half = 2 * 1024 * 1024
+  const size = 2 * half + 200
+  const ranges: { offset: number; length: number }[] = []
+  const fs = { read: async (_path: string, range: { offset: number; length: number }) => {
+    ranges.push(range)
+    return range.offset === 0 ? 'first line' : 'partial line\nlast line'
+  } }
+  expect(await readLog({ fs }, '/tmp/capture', size)).toBe('first line\nlast line')
+  expect(ranges).toEqual([{ offset: 0, length: half }, { offset: size - half, length: half }])
+  expect(await readLog({ fs }, '/tmp/empty', 0)).toBe('first line')
+  expect(ranges.at(-1)).toEqual({ offset: 0, length: 1 })
+})
+
+test('a rotated log resets counters and a quiet complete run finishes', async () => {
+  const text = 'test_host.py . [100%]\n'
+  let modified = NOW
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: modified }),
+    read: async () => text,
+  } } as unknown as EngineInterface
+  const old = run({ command: 'pytest', path: '/tmp/test.log', size: text.length + 100, counts: { passed: 12, failed: 0, skipped: 0, errored: 0 }, expectedTotal: 12 })
+  const fresh = await follow(engine, old, NOW)
+  expect(fresh).toMatchObject({ startedAt: NOW, expectedTotal: 12, counts: { passed: 1 }, fraction: 1, isDone: false })
+  expect((await follow(engine, fresh, NOW + 1000)).isDone).toBe(false)
+  modified = NOW + QUIET_MS + 1
+  const quiet = await follow(engine, fresh, modified)
+  expect(quiet).toMatchObject({ isDone: true, endedAt: modified })
+})
+
+test('run descriptions distinguish progress, completed counts and missing output', async () => {
+  const failed = run({ fraction: 0.43, counts: { passed: 2, failed: 1, skipped: 0, errored: 0 },
+    failures: [{ name: 'test_read', where: 'read.py:10', message: 'Not readable' }, { name: 'test_write' }] })
+  expect(headline(failed)).toBe('pytest · 43% · 1 failed')
+  expect(headline({ ...failed, isDone: true })).toBe('pytest · ✕ 1 failed')
+  expect(headline(run({ isDone: true }))).toBe('pytest · ✓ 0 passed')
+  expect(headline(run({ outputMissing: true }))).toBe('pytest · Output not found')
+  expect(headline(run({ isTruncated: true }))).toBe('pytest · Output truncated by RTK')
+  expect(failureReport(failed, 1)).toBe('- test_read (read.py:10): Not readable\n- and 1 more')
+  expect(failureReport(failed)).toContain('- test_write')
+  expect(statusOf({ ...failed, path: '/tmp/test.log' }, NOW).word).toBe('No new output')
+  expect(statusLine([run({ isDone: true, isTruncated: true, counts: failed.counts })], NOW)).toContain('Output truncated by RTK')
+  expect(statusLine([run({ isDone: true, isInterrupted: true, counts: failed.counts })], NOW)).toBe('pytest · ■ stopped · ✕ 1')
+})
+
+test('history windows deduplicate session runs and filter by agent and outcome', async () => {
+  const recent = run({ id: 'recent', startedAt: NOW - 1000, isDone: true, agentLabel: 'Verifier' })
+  const older = run({ id: 'older', startedAt: NOW - 2 * 86_400_000, isDone: true, isFailed: true })
+  const f = { window: 'day', agent: '', status: 'all' } as const
+  expect(isRun(recent)).toBe(true)
+  for (const value of [null, false, {}, { ...recent, isFailed: null }, { ...recent, counts: undefined }]) expect(isRun(value)).toBe(false)
+  expect(inWindow([recent], [older, recent], f, NOW)).toEqual([recent])
+  expect(inWindow([], [older, recent], { ...f, window: 'week' }, NOW)).toEqual([recent, older])
+  expect(inWindow([recent], [older], { ...f, window: 'session' }, NOW)).toEqual([recent])
+  expect(matches(older, { ...f, status: 'failed' }, NOW)).toBe(true)
+  expect(matches(recent, { ...f, status: 'passed', agent: 'Verifier' }, NOW)).toBe(true)
+  expect(matches(recent, { ...f, agent: 'Claude' }, NOW)).toBe(false)
+  expect(matches(run({}), { ...f, status: 'running' }, NOW)).toBe(true)
+})
+
+test('live estimates and compact history preserve the useful runs and names', async () => {
+  const running = run({ startedAt: NOW - 10_000, expectedDurationMs: 30_000 })
+  expect(remainingOf(running, NOW)).toBe(20_000)
+  expect(remainingOf(running, NOW + 90_000)).toBe(undefined)
+  expect(remainingOf(run({ isDone: true }), NOW)).toBe(undefined)
+  expect(Math.round(remainingOf(run({ samples: [{ at: 0, done: 1, fraction: 0.1 }, { at: 6000, done: 3, fraction: 0.4 }] }), NOW)!)).toBe(12_000)
+  const old = run({ cwd: '/repo', startedAt: NOW - 100, failures: [{ name: 'important' }] })
+  const finished = run({ cwd: '/repo', startedAt: NOW, isDone: true, passes: ['x'.repeat(2000), 'sample', 'important'], counts: { passed: 3, failed: 0, skipped: 0, errored: 0 } })
+  expect(compactRun(finished, [old]).passes).toEqual(['important', 'sample'])
+  expect(compactRun({ ...finished, isInterrupted: true }, [old]).passes).toBe(undefined)
+  expect(statusOf({ ...finished, isTruncated: true }, NOW).word).toBe('Output truncated')
+})
+
+test('a temporarily unreadable log stays running and two runs show their combined activity', async () => {
+  const path = '/tmp/background.output'
+  const waiting = run({ path, backgroundOutputPath: path, isBackground: true, size: 5, startedAt: NOW - 1000, lastOutputAt: NOW - 1000 })
+  let exists = false
+  const engine = { fs: {
+    stat: async () => {
+      if (!exists) throw new Error('Not created yet')
+      return { kind: 'file', size: 5, mtimeMs: NOW }
+    },
+    read: async () => { throw new Error('The log rotated') },
+  } } as unknown as EngineInterface
+  expect((await follow(engine, waiting, NOW)).isDone).toBe(false)
+  exists = true
+  expect((await follow(engine, waiting, NOW)).isDone).toBe(false)
+  expect((await follow(engine, { ...waiting, size: 0 }, NOW)).isDone).toBe(false)
+  const measured = run({ total: 5, counts: { passed: 3, failed: 0, skipped: 0, errored: 0 } })
+  expect(progressOf(measured)).toEqual({ fraction: 0.6, isEstimate: false })
+  expect(statusLine([measured, waiting], NOW)).toContain('+1 running')
 })

@@ -63,8 +63,6 @@ export type Framework = {
   /** Lines only its output has; any one of them is enough. */
   signature: RegExp[]
   rules: Rule[]
-  /** The line still being written, for runners that print marks with no newline. */
-  open?: Rule
 }
 
 const KEYS: readonly Key[] = ['passed', 'failed', 'skipped', 'errored']
@@ -304,7 +302,6 @@ const pytest: Framework = {
       t.isDone = true
     }],
   ],
-  open: [/^(?:(\S+\.py) )?\s*([.FEsxX]+)$/, (m, t) => marks(t, g(m, 2), PYTEST_MARKS)],
 }
 
 const UNITTEST_MARKS: Record<string, Key> = { '.': 'passed', F: 'failed', E: 'errored', s: 'skipped', x: 'skipped', u: 'passed' }
@@ -348,7 +345,6 @@ const unittest: Framework = {
       },
     ],
   ],
-  open: [/^[.FEsxu]+$/, (m, t) => marks(t, g(m, 0), UNITTEST_MARKS)],
 }
 
 const jest: Framework = {
@@ -773,7 +769,6 @@ const rspec: Framework = {
     }],
     [/^Finished in (.+?)(?: \(files took .*\))?$/, durationAt(1)],
   ],
-  open: [/^[.F*]+$/, (m, t) => marks(t, g(m, 0), RSPEC_MARKS)],
 }
 
 const MINITEST_MARKS: Record<string, Key> = { '.': 'passed', F: 'failed', E: 'errored', S: 'skipped' }
@@ -799,7 +794,6 @@ const minitest: Framework = {
     }],
     [/^Finished in ([\d.]+s)/, durationAt(1)],
   ],
-  open: [/^[.FES]+$/, (m, t) => marks(t, g(m, 0), MINITEST_MARKS)],
 }
 
 const PHPUNIT_MARKS: Record<string, Key> = {
@@ -863,7 +857,6 @@ const phpunit: Framework = {
     }],
     [/^\s+Duration:\s+(.+)$/, doneWith(1)],
   ],
-  open: [/^[.FEWRSIDN]+$/, (m, t) => marks(t, g(m, 0), PHPUNIT_MARKS)],
 }
 
 const PLAYWRIGHT_MARK: Record<string, Key> = { '✓': 'passed', ok: 'passed', '✘': 'failed', x: 'failed', '-': 'skipped', '°': 'skipped' }
@@ -1118,7 +1111,6 @@ const exunit: Framework = {
     }],
     [/^Finished in ([\d.]+) seconds/, (m, t) => { t.duration = `${g(m, 1)}s` }],
   ],
-  open: [/^[.F*]+$/, (m, t) => marks(t, g(m, 0), EXUNIT_MARKS)],
 }
 
 const dart: Framework = {
@@ -1223,7 +1215,6 @@ const busted: Framework = {
     }],
     [/^(?:Failure|Error) → (\S+) @ (\d+)$/, (m, t) => { fail(t, `${g(m, 1)}:${g(m, 2)}`, `${g(m, 1)}:${g(m, 2)}`) }],
   ],
-  open: [/^[●◼✱◌]+$/, (m, t) => marks(t, g(m, 0), BUSTED_MARKS)],
 }
 
 const zig: Framework = {
@@ -1371,9 +1362,7 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
     isFailed: false,
     seen: new Set(),
   }
-  const lines = clean.split('\n')
-  const isOpen = !clean.endsWith('\n')
-  for (const [i, raw] of lines.entries()) {
+  for (const raw of clean.split('\n')) {
     // A runner that redraws a line with \r leaves its last state last.
     const line = (raw.replace(/\r$/, '').split('\r').at(-1) ?? '').trimEnd()
     if (!line) continue
@@ -1388,18 +1377,12 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
       if (t.exitCode !== 0) t.isFailed = true
       continue
     }
-    let isMatched = false
     for (const [re, apply] of fw.rules) {
       const m = re.exec(line)
       if (m) {
         apply(m, t)
-        isMatched = true
         break
       }
-    }
-    if (!isMatched && isOpen && i === lines.length - 1 && fw.open) {
-      const m = fw.open[0].exec(line)
-      if (m) fw.open[1](m, t)
     }
   }
   return finish(fw, t)

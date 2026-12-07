@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import filePromises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import './shared-loader.ts'
 
 const { addLog, observeRuns } = await import('./monitor.ts')
 const { openStore } = await import('./store.ts')
+const { newRun } = await import('../hooks/runs.ts')
 const entry = fileURLToPath(new URL('./main.ts', import.meta.url))
 
 function fixture(t: TestContext) {
@@ -43,6 +46,86 @@ test('ignores non-test commands and records a passing Codex hook result', t => {
   const [run] = store.list()
   assert.equal(run?.outcome, 'passed')
   assert.equal(run?.counts.passed, 2)
+})
+
+test('the adapter classifies stale runs and follows a manual log while it is growing', async t => {
+  const { cwd, store } = fixture(t)
+  const now = Date.now()
+  store.start({
+    ...newRun('expired', 'Expired', now - 24 * 3600_000 - 1000),
+    workspace: cwd, outcome: 'running',
+  })
+  store.expire(now)
+  assert.equal(store.get('expired')?.summary, 'No completion was received')
+  const path = join(cwd, 'pytest.log')
+  writeFileSync(path, '')
+  const manual = addLog(store, path, cwd, now)
+  const observe = observeRuns(store)
+  assert.equal((await observe(cwd, now + 1000))[0]?.outcome, 'running')
+  writeFileSync(path, 'test_math.py . [50%]\n')
+  const partial = (await observe(cwd, now + 3000))[0]
+  assert.equal(partial?.counts.passed, 1)
+  assert.equal(partial?.outcome, 'running')
+  assert.ok(((await observe(cwd, now + 6000))[0]?.samples.length ?? 0) >= 2)
+  rmSync(path)
+  assert.equal((await observe(cwd, now + 7 * 60_000))[0]?.outcome, 'incomplete')
+  assert.equal(store.get(manual.id)?.outputMissing, true)
+})
+
+test('a log that becomes unreadable after stat stays pending and recovers', async t => {
+  const { cwd, store } = fixture(t)
+  const path = join(cwd, 'pytest.log')
+  writeFileSync(path, '5 passed in 0.08s\n')
+  const run = addLog(store, path, cwd)
+  const observe = observeRuns(store)
+  const open = filePromises.open
+  const denied = t.mock.method(filePromises, 'open', async (...args: Parameters<typeof open>) => {
+    if (args[0] === path) throw new Error('Log moved before open')
+    return open(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const waiting = (await observe(cwd))[0]
+    assert.equal(waiting?.outcome, 'running')
+    assert.equal(waiting?.counts.passed, 0)
+  } finally {
+    denied.mock.restore()
+    syncBuiltinESMExports()
+  }
+  const completed = (await observe(cwd))[0]
+  assert.equal(completed?.id, run.id)
+  assert.equal(completed?.outcome, 'passed')
+  assert.equal(completed?.counts.passed, 5)
+})
+
+test('Codex data paths resolve hook configuration, an installed cache and a home directory', t => {
+  const { cwd } = fixture(t)
+  const source = fileURLToPath(new URL('./store.ts', import.meta.url))
+  const environment = { ...process.env }
+  delete environment.TEST_MONITOR_DATA_DIR
+  delete environment.PLUGIN_DATA
+  delete environment.CODEX_HOME
+  const runStore = (file: string, options: NodeJS.ProcessEnv) => {
+    const method = `import { openStore } from ${JSON.stringify(pathToFileURL(file).href)}; openStore().close()`
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', method], {
+      env: options, cwd, encoding: 'utf8',
+    })
+    assert.equal(result.status, 0, result.stderr)
+  }
+  const configured = join(cwd, 'configured')
+  runStore(source, { ...environment, PLUGIN_DATA: configured })
+  assert.equal(existsSync(join(configured, 'runs.sqlite3')), true)
+  const cached = join(cwd, 'plugins', 'cache', 'marketplace', 'test-monitor', '1.0.3', 'codex')
+  mkdirSync(cached, { recursive: true })
+  const cachedFile = join(cached, 'store.ts')
+  copyFileSync(source, cachedFile)
+  runStore(cachedFile, environment)
+  assert.equal(existsSync(join(cwd, 'plugins', 'data', 'test-monitor-marketplace', 'runs.sqlite3')), true)
+  const preload = join(cwd, 'fixture-home.mjs')
+  writeFileSync(preload, `import os from 'node:os'; import { syncBuiltinESMExports } from 'node:module';
+    os.homedir = () => ${JSON.stringify(cwd)}; syncBuiltinESMExports();`)
+  runStore(source, { ...environment, NODE_OPTIONS: `${environment.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload)}`.trim() })
+  assert.equal(existsSync(join(cwd, '.codex', 'plugins', 'data', 'test-monitor-test-monitor', 'runs.sqlite3')), true)
 })
 
 test('a Codex rerun records a verified fix once', t => {

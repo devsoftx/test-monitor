@@ -1,5 +1,6 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import { newRun } from './runs'
 
 const pane = (bodyColumns: number) =>
   ({
@@ -221,6 +222,9 @@ test('Failing now pages its failures 10, 25, 50 or 100 at a time', async ($, on)
   expect([await range(), await shown()]).toEqual(['1–10 of 30', 10])
   await ui.press({ key: 'now-next' })
   expect([await range(), await shown()]).toEqual(['11–20 of 30', 10])
+  await ui.press({ key: 'now-prev' })
+  expect([await range(), await shown()]).toEqual(['1–10 of 30', 10])
+  await ui.press({ key: 'now-next' })
   await ui.press({ key: 'now-size-25' })
   expect([await range(), await shown()]).toEqual(['1–25 of 30', 25])
   await ui.press({ key: 'now-next' })
@@ -352,5 +356,212 @@ test('a buffered background command shows the pipe and an elapsed-time estimate 
   expect((await main.find({ type: 'Text', text: /held by \| tail -20/ }))?.text).toContain('Counts arrive')
   await main.unmount()
   await above.unmount()
+})
+
+test('session startup loads recent stored runs and slash commands clear or follow logs', async ($, on) => {
+  const at = 1_000_000
+  const clock = mock.clock(on, { now: at })
+  mock.store(on, {
+    invalid: 'ignored',
+    'run:invalid': 'ignored',
+    'run:stored': newRun('stored', 'Prior test run', at - 5000, { isDone: true, frameworkLabel: 'pytest' }),
+  })
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('command.register', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 20, mtimeMs: at + 2000 } }))
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('pytest.log') ? '2 passed in 0.50s\n' : '{ "version": "1.0.3" }' }))
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  const overview = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect((await overview.find({ type: 'Button', key: 'open-stored' }))?.props.label).toBe('Prior test run')
+  await overview.press({ key: 'window-session' })
+  expect(await overview.find({ type: 'Button', key: 'open-stored' })).toBe(undefined)
+  expect((await $.command.run({ command: 'test-monitor', args: 'pytest.log' })).text).toBe('Following /repo/pytest.log.')
+  await clock.advance(3000)
+  expect((await overview.find({ type: 'Text', text: /^Passed$/ }))?.text).toBe('Passed')
+  expect((await $.command.run({ command: 'test-monitor', args: '' })).text).toBe('Test Monitor opened.')
+  expect((await $.command.run({ command: 'test-monitor', args: 'clear' })).text).toBe('Cleared the finished runs of this session.')
+  expect((await $.command.run({ command: 'test-monitor', args: ' clear all ' })).text).toContain('stored history')
+  await clock.advance(60_000)
+  await overview.unmount()
+})
+
+test('the pane copies selected failures and fills the current chat prompt', async ($, on) => {
+  engine(on, JEST_OUTPUT)
+  const copies: string[] = []
+  const fills: string[] = []
+  on('ui.copy', (_, e) => { copies.push(e.text); return { value: undefined } })
+  on('prompt.fill', (_, e) => { fills.push(e.text); return { isFilled: false } })
+  await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'failures' })
+  const view = await $.ui.mount({ ...pane(96), surface: 'desktop' })
+  await view.press({ key: 'now-all' })
+  expect((await view.find({ type: 'Button', key: 'now-all' }))?.props.label).toBe('Select none')
+  await view.press({ key: 'now-copy' })
+  await view.press({ key: 'now-here' })
+  await view.press({ key: 'now-session' })
+  expect(copies[0]).toContain('calc › subtracts')
+  expect(fills[0]).toContain('These tests are failing')
+  expect(fills[1]).toContain('Start a new session')
+  await view.press({ key: 'now-all' })
+  expect((await view.find({ type: 'Button', key: 'now-all' }))?.props.label).toBe('Select all')
+  await view.press({ key: 'fix-failures' })
+  expect(fills[2]).toContain('Start a new session')
+  await view.press({ key: 'window-session' })
+  await view.press({ key: 'clear-runs' })
+  expect(await view.find({ type: 'Button', key: 'open-failures' })).toBe(undefined)
+  await view.unmount()
+})
+
+test('a background task notification reconciles a stopped run and hides its held-output progress', async ($, on) => {
+  engine(on, '')
+  mock.session(on)
+  on('tool.run', { tool: 'Bash' }, () => ({
+    result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'task-1', backgroundOutputPath: '/tmp/background' },
+  }))
+  on('fs.stat', () => ({ value: undefined }))
+  await $.tool.call({ tool: 'Bash', command: 'pytest | tail -3', run_in_background: true, tool_use_id: 'running' })
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  const notice = (task: string, phase: string) => $.session.append({
+    door: 'tool-message', origin: { kind: 'task-notification' }, uuid: `notice-${task}-${phase}`,
+    message: { type: 'user', content: [{ type: 'text', text:
+      `<task-notification><task-id>${task}</task-id><tool-use-id>running</tool-use-id><status>${phase}</status></task-notification>` }] },
+  } as Parameters<typeof $.session.append>[0])
+  await notice('unknown', 'killed')
+  await notice('task-1', 'running')
+  expect(await view.find({ type: 'Text', text: /held by \| tail/ })).toBeDefined()
+  await notice('task-1', 'killed')
+  expect((await view.find({ type: 'Text', text: /^Interrupted$/ }))?.text).toBe('Interrupted')
+  expect(await view.find({ type: 'Text', text: /held by \| tail/ })).toBe(undefined)
+  await view.unmount()
+})
+
+test('a subagent’s long run reads the full capture and notifies after it finishes', async ($, on) => {
+  let now = 1_000_000
+  const notified: string[] = []
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: now }))
+  on('agent.list', () => ({ value: [{ id: 'agent1', name: 'Verifier', type: 'test' }] }))
+  on('vcs.detect', () => ({ vcs: 'git', root: '/repo', mainRoot: '/root-repo', revision: 'abc', branch: 'worktree', defaultBranch: 'main', remote: null }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.notify', (_, e) => { notified.push(e.title ?? ''); return { value: undefined } })
+  on('store.set', () => ({ value: undefined }))
+  const output = '1 passed in 61.00s\n'
+  on('fs.stat', (_, e) => ({ value: e.path === '/tmp/capture' ? { kind: 'file', size: output.length, mtimeMs: now } : undefined }))
+  on('fs.read', (_, e) => ({ value: e.path === '/tmp/capture' ? output : '{"version":"1.0.3"}' }))
+  on('tool.call', () => {
+    now += 61_000
+    return { result: { stdout: 'No inline counts', stderr: '', interrupted: false, persistedOutputPath: '/tmp/capture' } }
+  })
+  await $.tool.call({ tool: 'Bash', command: 'pytest > missing.log', tool_use_id: 'subagent', agentId: 'agent1' })
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect(notified).toEqual(['Agent tests passed'])
+  expect((await view.find({ type: 'Text', text: /^Verifier$/ }))?.text).toBe('Verifier')
+  expect((await view.find({ type: 'Text', text: /root-repo · worktree/ }))?.text).toBe('root-repo · worktree')
+  const source = await view.find({ type: 'Button', text: /Verifier/ })
+  await view.press({ key: source?.key ?? '' })
+  expect(await view.find({ type: 'Button', key: 'agent-clear' })).toBeDefined()
+  await view.press({ key: 'agent-clear' })
+  await view.press({ key: 'live-open' })
+  expect((await view.find({ type: 'Text', text: /Redirected log could not be found/ }))?.text).toContain('1 passed')
+  await view.unmount()
+})
+
+test('a capture truncated by RTK remains incomplete when the inline result is empty', async ($, on) => {
+  engine(on, '')
+  const output = ' ✓ test/app.test.ts > works 1ms\n[RTK:PASSTHROUGH] Output truncated (9000 chars → 2000 chars)\n'
+  on('fs.stat', () => ({ value: { kind: 'file', size: output.length, mtimeMs: 1_000_000 } }))
+  on('fs.read', (_, e) => ({ value: e.path === '/tmp/output' ? output : '{}' }))
+  on('tool.run', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false, rawOutputPath: '/tmp/output' } }))
+  await $.tool.call({ tool: 'Bash', command: 'npx vitest run', tool_use_id: 'partial' })
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect((await view.find({ type: 'Text', text: /^Output truncated$/ }))?.text).toBe('Output truncated')
+  await view.unmount()
+})
+
+test('long finished runs announce whether tests failed, recovered, or were unavailable', async ($, on) => {
+  let now = 1_000_000
+  const titles: string[] = []
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: now }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.notify', (_, e) => { titles.push(e.title ?? ''); return { value: undefined } })
+  on('store.set', () => ({ value: undefined }))
+  on('fs.stat', () => ({ value: undefined }))
+  const log: Record<string, string> = {
+    fail: 'FAILED tests/test_app.py::test_writes\n1 failed in 63.0s',
+    fixed: '1 passed in 63.0s',
+    truncated: 'tests/test_app.py . [10%]\n[RTK:PASSTHROUGH] Output truncated (9000 chars → 2000 chars)',
+    unavailable: '',
+  }
+  on('tool.call', (_, e) => {
+    now += 63_000
+    return { result: { stdout: log[e.tool_use_id ?? ''], stderr: '', interrupted: false } }
+  })
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'fail', command: 'pytest' })
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'fixed', command: 'pytest' })
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'truncated', command: 'pytest -v' })
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'unavailable', command: 'pytest > never-written.log' })
+  expect(titles).toEqual(['Agent tests failed', 'Agent tests fixed', 'Agent test output truncated', 'Agent test output not found'])
+})
+
+test('the terminal can show a timeline while a manually followed log is growing', async ($, on) => {
+  const start = 1_000_000
+  const clock = mock.clock(on, { now: start })
+  mock.store(on)
+  let output = 'tests/test_app.py . [25%]\n'
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: output.length, mtimeMs: clock.now() } }))
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('pytest.log') ? output : '{}' }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'test-monitor', args: '/repo/pytest.log' })
+  await clock.advance(3000)
+  output += 'tests/test_main.py .. [75%]\n'
+  await clock.advance(6000)
+  const view = await $.ui.mount({ ...pane(100), surface: 'terminal' })
+  await view.press({ key: 'back' })
+  expect(await view.find({ type: 'Text', text: /^[▁▂▃▄▅▆▇█]{2,}$/ })).toBeDefined()
+  await view.unmount()
+})
+
+test('transient engine read and write errors leave the local run visible', async ($, on) => {
+  let now = 1_000_000
+  const denied = { deny: 'Test fixture refused the call' }
+  on('session.cwd', () => denied)
+  on('clock.now', () => ({ value: now }))
+  on('agent.list', () => denied)
+  on('store.set', () => denied)
+  on('store.keys', () => denied)
+  on('ui.notify', () => denied)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('fs.stat', (_, e) => e.path === '/tmp/unreadable' ? { value: { kind: 'file', size: 32, mtimeMs: now } } : denied)
+  on('fs.read', () => denied)
+  on('tool.call', () => {
+    now += 61_000
+    return { result: { stdout: '1 passed in 61.00s', stderr: '', interrupted: false, persistedOutputPath: '/tmp/unreadable' } }
+  })
+  await $.tool.call({ tool: 'Bash', command: 'pytest > backup.log', tool_use_id: 'unreadable', agentId: 'unavailable' })
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect((await view.find({ type: 'Text', text: /^Subagent$/ }))?.text).toBe('Subagent')
+  await view.press({ key: 'open-unreadable' })
+  expect(await view.find({ type: 'Text', text: /1 passed/ })).toBeDefined()
+  expect((await $.command.run({ command: 'test-monitor', args: 'clear all' })).text).toContain('stored history')
+  expect((await $.command.run({ command: 'test-monitor', args: 'new.log' })).text).toBe('Following //new.log.')
+  await view.unmount()
+  const survey = await $.ui.mount({ ...band, props: { ...band.props, hasSurvey: true }, surface: 'desktop' })
+  expect(await survey.find({ type: 'Button', key: 'band-open' })).toBe(undefined)
+  await survey.unmount()
 })
 

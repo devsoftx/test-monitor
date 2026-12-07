@@ -55,7 +55,7 @@ function countSummary(run) {
 }
 
 function showLive(run) {
-  const key = JSON.stringify(run && [run.id, run.counts, run.fraction, run.chart, run.outcome, run.outputNotice, run.fixedCount])
+  const key = JSON.stringify(run && [run.id, run.counts, run.fraction, run.isEstimate, run.chart, run.outcome, run.outputNotice, run.fixedCount])
   if (key === liveKey) return
   liveKey = key
   byId('passed').textContent = numbers.format(run?.counts.passed ?? 0)

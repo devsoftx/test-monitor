@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { languageBadge, statusIcon } from './icons'
+import { dot, languageBadge, metaIcon, statusIcon } from './icons'
 import type { IconKind } from './icons'
 
 const KINDS: IconKind[] = ['passed', 'failed', 'errored', 'skipped', 'running', 'interrupted', 'quiet', 'files']
@@ -26,4 +26,16 @@ test("a language's badge carries its letters; an unknown one a flask; a UI runne
   expect(languageBadge('generic', '')).not.toContain('<text')
   expect(languageBadge('playwright', 'JavaScript')).toContain('stroke="#24292f"')
   expect(languageBadge('jest', 'JavaScript')).not.toContain('stroke="#24292f"')
+})
+
+test('metadata icons and live indicators render on the requested surface', async () => {
+  for (const kind of ['clock', 'calendar', 'agent', 'subagent', 'branch', 'tests', 'pie', 'tag', 'chart'] as const) {
+    expect(metaIcon(kind, 12)).toContain('width="12"')
+  }
+  expect(dot('#123456')).not.toContain('<animate')
+  expect(dot('#123456', 8, true)).toContain('<animate')
+  expect(statusIcon('passed')).toContain('width="16"')
+  expect(metaIcon('chart')).toContain('width="14"')
+  expect(languageBadge('phpunit', 'PHP')).toContain('font-size="11.5"')
+  expect(languageBadge('dotnet', 'C#')).toContain('>C#<')
 })
