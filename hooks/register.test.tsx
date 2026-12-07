@@ -34,6 +34,7 @@ type On = Parameters<TestBody>[1]
 /** The engine beneath the mod, as far as one Bash call of the main agent needs it. */
 function engine(on: On, stdout: string) {
   on('session.cwd', () => ({ value: '/repo/web' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('env.get', () => ({ value: '/Users/me' }))
   on('clock.now', () => ({ value: 1_000_000 }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -123,6 +124,31 @@ test('the terminal gets glyphs, not drawings', async ($, on) => {
   await ui.unmount()
 })
 
+test('the terminal pane inherits its background and the desktop keeps the themed header', async ($, on) => {
+  let surface: 'terminal' | 'desktop' = 'terminal'
+  const backgrounds: (string | undefined)[] = []
+  on('session.surfaces', () => ({ value: [surface] }))
+  on('ui.open', (_, event) => {
+    backgrounds.push(event.backgroundColor)
+    return { value: { isPlaced: true } }
+  })
+  const command = {
+    command: 'test-monitor', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 180 },
+  } as const
+
+  await $.command.run(command)
+  const terminal = await $.ui.mount({ ...pane(80), surface })
+  expect((await terminal.findAll({ type: 'Box' })).filter(box => box.props.backgroundColor)).toHaveLength(0)
+  await terminal.unmount()
+
+  surface = 'desktop'
+  await $.command.run(command)
+  const desktop = await $.ui.mount({ ...pane(80), surface })
+  expect((await desktop.findAll({ type: 'Box' })).filter(box => box.props.backgroundColor === 'subtle')).toHaveLength(1)
+  expect(backgrounds).toEqual(['transparent', undefined])
+  await desktop.unmount()
+})
+
 test('a command that is not a test run passes by untouched', async ($, on) => {
   engine(on, 'x')
   await $.tool.call({ tool: 'Bash', command: 'tail -f pytest.log' })
@@ -148,6 +174,7 @@ test('a refused Bash call leaves no speculative run or pane open', async ($, on)
 test('a before-execution error envelope is never committed as a finished run', async ($, on) => {
   let saved = false
   on('session.cwd', () => ({ value: '/repo/web' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: 1_000_000 }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
@@ -268,6 +295,7 @@ test('a verified rerun shows Fixed and removes obsolete fix actions', async ($, 
   let now = 1_000_000
   const statusLines: (string | undefined)[] = []
   on('session.cwd', () => ({ value: '/repo/web' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: now++ }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', (_, e) => { statusLines.push(e.text); return { value: undefined } })
@@ -331,6 +359,7 @@ test('a buffered background command shows the pipe and an elapsed-time estimate 
   let now = 1_000_000
   const lines: (string | undefined)[] = []
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: now }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', (_, event) => { lines.push(event.text); return { value: undefined } })
@@ -367,6 +396,7 @@ test('session startup loads recent stored runs and slash commands clear or follo
     'run:stored': newRun('stored', 'Prior test run', at - 5000, { isDone: true, frameworkLabel: 'pytest' }),
   })
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('command.register', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -442,6 +472,7 @@ test('a subagent’s long run reads the full capture and notifies after it finis
   let now = 1_000_000
   const notified: string[] = []
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: now }))
   on('agent.list', () => ({ value: [{ id: 'agent1', name: 'Verifier', type: 'test' }] }))
   on('vcs.detect', () => ({ vcs: 'git', root: '/repo', mainRoot: '/root-repo', revision: 'abc', branch: 'worktree', defaultBranch: 'main', remote: null }))
@@ -487,6 +518,7 @@ test('long finished runs announce whether tests failed, recovered, or were unava
   let now = 1_000_000
   const titles: string[] = []
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: now }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
@@ -517,6 +549,7 @@ test('the terminal can show a timeline while a manually followed log is growing'
   mock.store(on)
   let output = 'tests/test_app.py . [25%]\n'
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: undefined }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -538,6 +571,7 @@ test('transient engine read and write errors leave the local run visible', async
   let now = 1_000_000
   const denied = { deny: 'Test fixture refused the call' }
   on('session.cwd', () => denied)
+  on('session.surfaces', () => ({ value: ['desktop'] }))
   on('clock.now', () => ({ value: now }))
   on('agent.list', () => denied)
   on('store.set', () => denied)
