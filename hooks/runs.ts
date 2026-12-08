@@ -175,7 +175,7 @@ export async function follow($: EngineInterface, run: Run, now: number, taskEnde
 /** Who ran a run and where: kept when its log starts over. */
 export function source(r: Run): Partial<Run> {
   const out: Partial<Run> = {}
-  for (const key of ['agentLabel', 'agentType', 'agentId', 'project', 'branch', 'cwd', 'isBackground', 'backgroundTaskId', 'backgroundOutputPath', 'logUnavailable', 'commandKey', 'expectedTotal', 'expectedDurationMs', 'bufferedBy'] as const) {
+  for (const key of ['agentLabel', 'agentType', 'agentId', 'project', 'branch', 'cwd', 'worktree', 'isBackground', 'backgroundTaskId', 'backgroundOutputPath', 'logUnavailable', 'commandKey', 'expectedTotal', 'expectedDurationMs', 'bufferedBy'] as const) {
     if (r[key] !== undefined) Object.assign(out, { [key]: r[key] })
   }
   return out
