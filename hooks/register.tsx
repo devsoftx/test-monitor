@@ -5,7 +5,7 @@ import type { Filter, Page, Run } from '../types'
 import { bar, blocks, COLORS, donut, liveLines, rates, ring, runBars, span, sparkline, throughput } from './charts'
 import type { LivePoint } from './charts'
 import { findTestCommand, shorten } from './command'
-import { copyText, countFixedTests, currentFailures, failingNow, failingOf, herePrompt, newSessionPrompt } from './fix'
+import { archiveKey, copyText, currentFailures, failingNow, failingOf, fixedFailureKeys, herePrompt, newSessionPrompt, verifiedFixes } from './fix'
 import type { Failing } from './fix'
 import { ago, basename, compact, stamp, stopwatch } from './format'
 import { dot, languageBadge, metaIcon, statusIcon } from './icons'
@@ -41,6 +41,7 @@ const MAX_RUNS = 30
 // A run this long has likely been left to itself: say on the desktop when it ends.
 const NOTIFY_AFTER_MS = 60_000
 const STORE_PREFIX = 'run:'
+const ARCHIVE_STORE_KEY = 'archived-failures'
 const HISTORY_MAX = 300
 // Other sessions' finished runs land in the store; look for new ones this often.
 const HISTORY_EVERY_MS = 60_000
@@ -64,6 +65,8 @@ const filter = atom(
 const history = atom({ plugin: 'test-monitor', key: 'history' } as const, [] as Run[], { shape: 'history-1' })
 // Failing tests ticked for a fix, by `pickKey`.
 const selected = atom({ plugin: 'test-monitor', key: 'selected' } as const, [] as string[], { shape: 'selected-1' })
+const archiveRevision = atom({ plugin: 'test-monitor', key: 'archiveRevision' } as const, 0, { shape: 'archive-revision-1' })
+const archiveExpanded = atom({ plugin: 'test-monitor', key: 'archiveExpanded' } as const, false, { shape: 'archive-expanded-1' })
 const pages = atom({ plugin: 'test-monitor', key: 'pages' } as const, {} as Record<string, Page>, { shape: 'pages-1' })
 const PAGE_SIZES: readonly Page['size'][] = [10, 25, 50, 100]
 // The run the person hid the band for; the band comes back for the next one.
@@ -79,6 +82,38 @@ function keyOf(value: string): string {
 }
 
 type Bash = BuiltinToolResults['Bash']
+
+function archiveKeys(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : []
+}
+
+async function readArchive($: EngineInterface): Promise<ReadonlySet<string>> {
+  await read($, archiveRevision)
+  return new Set(archiveKeys(await $.store.get(ARCHIVE_STORE_KEY).catch(() => undefined)))
+}
+
+async function changeArchive($: EngineInterface, items: readonly Failing[], shouldArchive: boolean): Promise<void> {
+  const keys = items.map(archiveKey)
+  try {
+    // One compare-and-set preserves changes from other sessions and saves the selection together.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { value, version } = await $.store.get(ARCHIVE_STORE_KEY, { isVersioned: true })
+      const next = new Set(archiveKeys(value))
+      for (const key of keys) {
+        if (shouldArchive) next.add(key)
+        else next.delete(key)
+      }
+      if (!(await $.store.set(ARCHIVE_STORE_KEY, [...next], { ifVersion: version })).isSet) continue
+      const picked = new Set(items.map(item => item.key))
+      await update($, selected, list => list.filter(key => !picked.has(key)))
+      await update($, archiveRevision, revision => revision + 1)
+      return
+    }
+  } catch {
+    // The next render can recover a saved archive if the UI update itself failed.
+  }
+  $.ui.toast('Could not save the failure archive. Try again.')
+}
 
 /** Keeps a finished run where every session's pane can find it. */
 async function remember($: EngineInterface, r: Run): Promise<void> {
@@ -116,8 +151,8 @@ async function commit($: EngineInterface, change: (list: Run[]) => Run[]): Promi
     ended = []
     after = changed.map(r => {
       if (!r.isDone || !liveIds.has(r.id)) return r
-      const fixedCount = countFixedTests(r, prior)
-      const finished = fixedCount ? { ...r, fixedCount } : r
+      const { count, keys } = verifiedFixes(r, prior)
+      const finished = count ? { ...r, fixedCount: count, fixedFailures: keys } : r
       ended.push(finished)
       return finished
     })
@@ -179,6 +214,7 @@ async function sourceOf($: EngineInterface, agentId: string | undefined, dir: st
   }
   const vcs = await $.vcs.detect({ path: dir }).catch(() => null)
   out.project = basename(vcs?.mainRoot ?? vcs?.root ?? dir)
+  if (vcs?.root) out.worktree = vcs.root
   if (vcs?.branch) out.branch = vcs.branch
   return out
 }
@@ -270,6 +306,7 @@ export const register: Register = on => {
 
     const start = await $.clock.now()
     const id = e.tool_use_id ?? `bash:${start}`
+    await recall($).catch(() => undefined)
     const earlier = [...(await read($, runs)), ...(await read($, history))]
     const expected = expectedTotal(earlier, found.key)
     const duration = expectedDuration(earlier, found)
@@ -346,9 +383,10 @@ export const register: Register = on => {
       await update($, active, () => '')
       if (arg === 'clear all') {
         for (const key of await $.store.keys().catch(() => [] as string[])) {
-          if (key.startsWith(STORE_PREFIX)) await $.store.delete(key).catch(() => undefined)
+          if (key.startsWith(STORE_PREFIX) || key === ARCHIVE_STORE_KEY) await $.store.delete(key).catch(() => undefined)
         }
         await update($, history, () => [])
+        await update($, archiveRevision, revision => revision + 1)
         return { text: 'Cleared the finished runs and the stored history.' }
       }
       return { text: 'Cleared the finished runs of this session.' }
@@ -374,7 +412,9 @@ export const register: Register = on => {
     const ticked = await read($, clock)
     const now = Math.max(ticked, ...list.map(r => r.checkedAt), 0)
     const running = list.filter(r => !r.isDone)
-    const failures = running.length ? undefined : currentFailures(inWindow(list, await read($, history), { status: 'all', window: 'week', agent: '' }, now))
+    const failures = running.length ? undefined : currentFailures(
+      inWindow(list, await read($, history), { status: 'all', window: 'week', agent: '' }, now), await readArchive($),
+    )
     const recent = list.find(r => r.isDone && now - (r.endedAt ?? r.checkedAt) < BAND_AFTER_MS &&
       (failures?.has(r.id) || r.isInterrupted || (r === list[0] && r.fixedCount)))
     const r = running[0] ?? recent
@@ -455,6 +495,7 @@ export const register: Register = on => {
     const Svg = !isTerminal && 'Svg' in ui ? ui.Svg : undefined
     const session = await read($, runs)
     const stored = await read($, history)
+    const fixed = fixedFailureKeys([...session, ...stored])
     const f = await read($, filter)
     const chosen = await read($, active)
     const ticked = await read($, clock)
@@ -511,11 +552,13 @@ export const register: Register = on => {
     const paging = await read($, pages)
     const turnTo = (scope: string, page: Page) => update($, pages, all => ({ ...all, [scope]: page }))
 
-    const failureList = (items: Failing[], scope: string, title: string) => {
-      const keys = items.map(x => x.key)
-      const ticked = items.filter(x => picked.has(x.key))
-      const target = ticked.length ? ticked : items
-      const isAll = ticked.length === items.length && items.length > 0
+    const failureList = (items: Failing[], scope: 'now' | 'run' | 'archive', title: string) => {
+      const isArchive = scope === 'archive'
+      const actionable = items.filter(item => !fixed.has(archiveKey(item)))
+      const keys = actionable.map(x => x.key)
+      const ticked = actionable.filter(x => picked.has(x.key))
+      const target = ticked.length ? ticked : actionable
+      const isAll = ticked.length === actionable.length && actionable.length > 0
       const page = paging[scope] ?? { size: 10, index: 0 }
       const count = Math.max(1, Math.ceil(items.length / page.size))
       // A list that shrank since (a test fixed, a run cleared) shows its last page.
@@ -526,8 +569,8 @@ export const register: Register = on => {
         <Box flexDirection="column" gap="xs">
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
             <Box flexDirection="row" gap="xs" alignItems="center">
-              {outcomeIcon('failed', title, 15)}
-              <Text weight="semibold" color="error">
+              {!isArchive && outcomeIcon('failed', title, 15)}
+              <Text weight="semibold" color={isArchive ? 'subtle' : 'error'}>
                 {`${title} · ${fmt(items.length)}`}
               </Text>
               {ticked.length > 0 && (
@@ -536,31 +579,46 @@ export const register: Register = on => {
                 </Text>
               )}
             </Box>
-            <Box flexDirection="row" gap="xs" flexWrap="wrap">
+            {actionable.length > 0 && <Box flexDirection="row" gap="xs" flexWrap="wrap">
               <Button key={`${scope}-all`} label={isAll ? 'Select none' : 'Select all'} onPress={() => choose(keys, !isAll)} />
-              <Button key={`${scope}-copy`} label="Copy" onPress={press => $.ui.copy({ text: copyText(target), surface: press.surface })} />
-              <Button key={`${scope}-here`} label="Fix here" onPress={() => fixHere(target)} />
-              <Button
-                key={`${scope}-session`}
-                variant="primary"
-                label={ticked.length ? `Fix ${fmt(ticked.length)} in new session` : 'Fix all in new session'}
-                onPress={() => fixInSession(target)}
-              />
-            </Box>
+              {scope === 'now' && (
+                <Button key="now-archive" label={ticked.length ? `Archive ${fmt(ticked.length)}` : 'Archive all'} onPress={() => changeArchive($, target, true)} />
+              )}
+              {isArchive ? (
+                <Button key="archive-restore" label={ticked.length ? `Restore ${fmt(ticked.length)}` : 'Restore all'} onPress={() => changeArchive($, target, false)} />
+              ) : (
+                <>
+                  <Button key={`${scope}-copy`} label="Copy" onPress={press => $.ui.copy({ text: copyText(target), surface: press.surface })} />
+                  <Button key={`${scope}-here`} label="Fix here" onPress={() => fixHere(target)} />
+                  <Button
+                    key={`${scope}-session`}
+                    variant="primary"
+                    label={ticked.length ? `Fix ${fmt(ticked.length)} in new session` : 'Fix all in new session'}
+                    onPress={() => fixInSession(target)}
+                  />
+                </>
+              )}
+            </Box>}
           </Box>
           {rows.map(x => {
+            const isFixed = fixed.has(archiveKey(x))
             const isOn = picked.has(x.key)
-            const about = [x.failure.where, scope === 'now' ? `${x.run.agentLabel ?? 'Claude'} · ${shorten(x.run.label, 48)}` : '']
+            const about = [x.failure.where, scope !== 'run' ? `${x.run.agentLabel ?? 'Claude'} · ${shorten(x.run.label, 48)}` : '']
               .filter(Boolean)
               .join(' · ')
             return (
-              <Box key={`${scope}-row-${keyOf(x.key)}`} flexDirection="column" paddingLeft="sm" borderStyle="single" borderColor={isOn ? 'suggestion' : 'error'} minWidth={0}>
-                <Button key={`${scope}-pick-${keyOf(x.key)}`} plain onPress={() => toggle(x.key)}>
-                  <Text color={isOn ? 'suggestion' : 'subtle'}>{isOn ? '☑ ' : '☐ '}</Text>
-                  <Text mono color="error">
-                    {x.failure.name}
-                  </Text>
-                </Button>
+              <Box key={`${scope}-row-${keyOf(x.key)}`} flexDirection="column" paddingLeft="sm" borderStyle="single" borderColor={isFixed ? 'success' : isOn ? 'suggestion' : isArchive ? 'subtle' : 'error'} minWidth={0}>
+                {isFixed ? (
+                  <Box flexDirection="row" alignItems="center" gap="xs" flexWrap="wrap">
+                    <Text weight="semibold" color="success">Fixed</Text>
+                    <Text mono>{x.failure.name}</Text>
+                  </Box>
+                ) : (
+                  <Button key={`${scope}-pick-${keyOf(x.key)}`} plain onPress={() => toggle(x.key)}>
+                    <Text color={isOn ? 'suggestion' : 'subtle'}>{isOn ? '☑ ' : '☐ '}</Text>
+                    <Text mono color={isArchive ? 'text' : 'error'}>{x.failure.name}</Text>
+                  </Button>
+                )}
                 {x.failure.message && (
                   <Text size="footnote" dimColor>
                     {x.failure.message}
@@ -767,7 +825,11 @@ export const register: Register = on => {
     const tests = forAgent.reduce((n, r) => n + sum(r.counts), 0)
     const averageMs = finished.length ? finished.reduce((n, r) => n + durationOf(r, now), 0) / finished.length : 0
     const byStatus = (status: Filter['status']) => forAgent.filter(r => matches(r, { ...f, status }, now)).length
-    const broken = failingNow(pool).filter(({ run }) => !f.agent || (run.agentLabel ?? 'Claude') === f.agent)
+    const archived = await readArchive($)
+    const hidden = new Set([...archived, ...fixed])
+    const broken = failingNow(pool, hidden).filter(({ run }) => !f.agent || (run.agentLabel ?? 'Claude') === f.agent)
+    const archivedFailures = forAgent.filter(r => r.isDone).flatMap(failingOf).filter(item => hidden.has(archiveKey(item)))
+    const isArchiveExpanded = await read($, archiveExpanded)
 
     // Agents and where they ran, the reference's "most active sources".
     const sources = new Map<string, { label: string; detail: string; last: Run; runs: number }>()
@@ -825,6 +887,7 @@ export const register: Register = on => {
       const tags = [r.isBackground ? 'background' : '', UI_RUNNERS.has(r.framework) ? 'UI' : ''].filter(Boolean)
       const where = r.project ? (r.branch ? `${r.project} · ${r.branch}` : r.project) : ''
       const border: Color = st.key === 'failed' || st.key === 'interrupted' ? 'error' : st.key === 'running' ? 'suggestion' : 'subtle'
+      const failures = failingOf(r).filter(item => !fixed.has(archiveKey(item)))
       return (
         <Box key={`row-${r.id}`} flexDirection="column" gap="xs" paddingX="sm" paddingY="xs" borderStyle="round" borderColor={border} minWidth={0}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm" flexWrap="wrap">
@@ -834,8 +897,8 @@ export const register: Register = on => {
             </Box>
             <Box flexDirection="row" gap="xs" alignItems="center">
               {pill(r)}
-              {r.isDone && r.failures.length > 0 && (
-                <Button key={`fix-${r.id}`} label="Fix in new session" onPress={() => fixInSession(failingOf(r))} />
+              {r.isDone && failures.length > 0 && (
+                <Button key={`fix-${r.id}`} label="Fix in new session" onPress={() => fixInSession(failures)} />
               )}
             </Box>
           </Box>
@@ -1011,6 +1074,13 @@ export const register: Register = on => {
         {broken.length > 0 && (
           <Box flexDirection="column" gap="sm" borderStyle="round" borderColor="error" padding="md" minWidth={0}>
             {failureList(broken, 'now', 'Failing now')}
+          </Box>
+        )}
+
+        {archivedFailures.length > 0 && (
+          <Box flexDirection="column" gap="sm" borderStyle="round" borderColor="subtle" padding="sm" minWidth={0}>
+            <Button key="archive-toggle" label={isArchiveExpanded ? 'Hide archived failures' : `Archived failures (${fmt(archivedFailures.length)})`} onPress={() => update($, archiveExpanded, open => !open)} />
+            {isArchiveExpanded && failureList(archivedFailures, 'archive', 'Archived failures')}
           </Box>
         )}
 

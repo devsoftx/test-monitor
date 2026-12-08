@@ -53,6 +53,8 @@ export type Run = {
   project?: string
   branch?: string
   cwd?: string
+  /** Absolute root of this checkout, distinct from the repository's main checkout. */
+  worktree?: string
   /** It went on in the background rather than while the agent waited. */
   isBackground?: boolean
   /** Which command this is, wherever its output goes: `findTestCommand`'s key. */
@@ -86,6 +88,8 @@ export type Run = {
   passes?: string[]
   /** Previously failing tests that this run verified as passing. */
   fixedCount?: number
+  /** The earlier failure occurrences this result verified as passing. */
+  fixedFailures?: string[]
   summary?: string
   duration?: string
   exitCode?: number
@@ -114,6 +118,10 @@ declare module 'claude-code' {
       history: Shaped<Run[]>
       /** Failing tests ticked for a fix: a run's id and the test's name, a newline between. */
       selected: Shaped<string[]>
+      /** Changes to the shared archive redraw the pane and the band. */
+      archiveRevision: Shaped<number>
+      /** Whether the overview is showing its archived failures. */
+      archiveExpanded: Shaped<boolean>
       /** Each failure list's paging, by list. */
       pages: Shaped<Record<string, Page>>
       /** The run the band was hidden for. */
