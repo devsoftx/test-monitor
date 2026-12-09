@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import { archiveKey, failingOf } from './fix'
 import { newRun } from './runs'
 
 const pane = (bodyColumns: number) =>
@@ -40,7 +41,7 @@ function engine(on: On, stdout: string) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  on('store.set', () => ({ value: undefined }))
+  mock.store(on)
   on('vcs.detect', () => ({ vcs: 'git', root: '/repo', mainRoot: '/repo', revision: 'abc', branch: 'main', defaultBranch: 'main', remote: null }))
   on('tool.call', () => ({ result: { stdout, stderr: '', interrupted: false } }))
 }
@@ -218,6 +219,91 @@ test('failing tests can be ticked, and the ticked ones sent to a new session', a
   await ui.unmount()
 })
 
+test('Failing now archives selected occurrences, omits them from fix prompts, and can restore them', async ($, on) => {
+  const archivedName = 'broken addition'
+  const activeName = 'broken subtraction'
+  engine(on, `FAIL src/math.test.js\n  ✕ ${archivedName} (5 ms)\n  ✕ ${activeName} (5 ms)\nTests:       2 failed, 2 total`)
+  const prompts: string[] = []
+  on('prompt.fill', (_, event) => {
+    prompts.push(event.text)
+    return { isFilled: true }
+  })
+  await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'archived_run' })
+
+  const overview = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  const above = await $.ui.mount({ ...band, surface: 'desktop' })
+  const [first] = (await overview.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('now-pick-'))
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 2')
+  await overview.press({ key: first?.key ?? '' })
+  expect((await overview.find({ type: 'Button', key: 'now-archive' }))?.props.label).toBe('Archive 1')
+  await overview.press({ key: 'now-archive' })
+
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 1')
+  expect(await overview.find({ type: 'Text', text: archivedName })).toBe(undefined)
+  expect((await above.find({ type: 'Button', key: 'band-fix' }))?.props.label).toBe('Fix 1 in new session')
+  await overview.press({ key: 'now-here' })
+  expect(prompts[0]).toContain(activeName)
+  expect(prompts[0]).not.toContain(archivedName)
+  await overview.press({ key: 'now-archive' })
+  expect(await overview.find({ type: 'Text', text: /^Failing now/ })).toBe(undefined)
+  expect(await above.find({ type: 'Button', key: 'band-fix' })).toBe(undefined)
+  expect((await overview.find({ type: 'Button', key: 'archive-toggle' }))?.props.label).toBe('Archived failures (2)')
+  expect(await overview.find({ type: 'Button', key: 'open-archived_run' })).toBeDefined()
+
+  await overview.press({ key: 'archive-toggle' })
+  expect(await overview.find({ type: 'Text', text: archivedName })).toBeDefined()
+  const [restore] = (await overview.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('archive-pick-'))
+  await overview.press({ key: restore?.key ?? '' })
+  expect((await overview.find({ type: 'Button', key: 'archive-restore' }))?.props.label).toBe('Restore 1')
+  await overview.press({ key: 'archive-restore' })
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 1')
+  await overview.press({ key: 'archive-restore' })
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 2')
+  expect(await overview.find({ type: 'Button', key: 'archive-toggle' })).toBe(undefined)
+  await above.unmount()
+  await overview.unmount()
+})
+
+test('loads saved archives and preserves them through denied and concurrent writes', async ($, on) => {
+  const at = 1_000_000
+  const report = newRun('from_another_session', 'Earlier pytest', at - 1000, {
+    isDone: true, isFailed: true, counts: { passed: 0, failed: 2, skipped: 0, errored: 0 },
+    failures: [{ name: 'test_archived' }, { name: 'test_visible' }],
+  })
+  const [archivedKey, visibleKey] = failingOf(report).map(archiveKey)
+  const writes: unknown[] = []
+  let deny = true
+  let conflict = true
+  mock.clock(on, { now: at })
+  on('store.set', { key: 'archived-failures' }, (_, event, next) => {
+    if (deny) return { deny: 'Could not lock the store' }
+    writes.push(event.value)
+    if (conflict) {
+      conflict = false
+      return next({ ...event, ifVersion: 0 })
+    }
+    return next(event)
+  })
+  mock.store(on, { [`run:${report.id}`]: report, 'archived-failures': [archivedKey] })
+  const toasts: string[] = []
+  on('ui.toast', (_, event) => { toasts.push(event.text); return { value: undefined } })
+  on('command.register', () => ({ value: { command: 'test-monitor' } }))
+  on('session.start', (_, event) => ({ cwd: event.cwd }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  const overview = await $.ui.mount({ ...pane(100), surface: 'terminal' })
+  expect((await overview.find({ type: 'Text', text: /^Failing now/ }))?.text).toBe('Failing now · 1')
+  expect(await overview.find({ type: 'Text', text: 'test_archived' })).toBe(undefined)
+  await overview.press({ key: 'now-archive' })
+  expect(await overview.find({ type: 'Text', text: 'test_visible' })).toBeDefined()
+  expect(toasts).toContain('Could not save the failure archive. Try again.')
+  deny = false
+  await overview.press({ key: 'now-archive' })
+  expect(writes).toEqual([[archivedKey, visibleKey], [archivedKey, visibleKey]])
+  expect(await overview.find({ type: 'Text', text: /^Failing now/ })).toBe(undefined)
+  await overview.unmount()
+})
+
 test('Live execution follows the newest run, with its passed, failed and skipped counts', async ($, on) => {
   engine(on, JEST_OUTPUT)
   await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'toolu_1' })
@@ -291,7 +377,7 @@ const band = {
   },
 } as const
 
-test('a verified rerun shows Fixed and removes obsolete fix actions', async ($, on) => {
+test('a verified rerun archives the resolved failure as Fixed and removes its fix actions', async ($, on) => {
   let now = 1_000_000
   const statusLines: (string | undefined)[] = []
   on('session.cwd', () => ({ value: '/repo/web' }))
@@ -322,6 +408,14 @@ test('a verified rerun shows Fixed and removes obsolete fix actions', async ($, 
   expect((await above.find({ type: 'Text', text: /Jest · Fixed/ }))?.text).toContain('Jest · Fixed')
   expect(statusLines.at(-1)).toContain('Fixed 1 test')
   expect((await overview.find({ type: 'Button', key: 'open-failing' }))?.props.label).toBe('git status; npx jest')
+  expect(await overview.find({ type: 'Button', key: 'fix-failing' })).toBe(undefined)
+  expect((await overview.find({ type: 'Button', key: 'archive-toggle' }))?.props.label).toBe('Archived failures (1)')
+  await overview.press({ key: 'archive-toggle' })
+  expect(await overview.find({ type: 'Text', text: 'calc › subtracts' })).toBeDefined()
+  expect(await overview.find({ type: 'Button', key: 'archive-restore' })).toBe(undefined)
+  await overview.press({ key: 'open-failing' })
+  expect(await overview.find({ type: 'Text', text: 'Fixed' })).toBeDefined()
+  expect(await overview.find({ type: 'Button', key: 'run-session' })).toBe(undefined)
   await above.unmount()
   await overview.unmount()
 })

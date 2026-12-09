@@ -17,6 +17,7 @@ const steps = [
   { id: 'quoted', command: 'grep -E "a|pytest" sample.txt | head -3' },
   // Preserve the failed runner's exit status in the completed Bash result.
   { id: 'failed', command: `touch fail-marker; ${run('result')}; printf 'exit=%s\\n' "$?"` },
+  { id: 'other_worktree', command: `cd sibling && ${run('result')}; cd ..` },
   { id: 'fixed', command: `rm -f fail-marker; ${run('result')} | tail -20` },
   { id: 'background_a', command: `PAIR=a ${run('background')}`, background: true },
   { id: 'background_b', command: `PAIR=b ${run('background')}`, background: true },
@@ -117,7 +118,7 @@ async function fixture(directory) {
   ])
 }
 
-test('Claude Code records a confirmed fix and independent concurrent Bash tasks', { timeout: 55_000 }, async t => {
+test('Claude Code archives a verified fix in its worktree and tracks concurrent Bash tasks', { timeout: 55_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'test-monitor-claude-e2e-'))
   let provider
   try {
@@ -125,6 +126,11 @@ test('Claude Code records a confirmed fix and independent concurrent Bash tasks'
     const config = join(root, 'claude')
     await Promise.all([mkdir(cwd), mkdir(config)])
     await fixture(cwd)
+    const git = (...args) => exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd })
+    await git('init', '--quiet')
+    await git('add', '--', 'result.mjs')
+    await git('-c', 'user.name=Test Monitor', '-c', 'user.email=test-monitor@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Test fixture')
+    await git('worktree', 'add', '--quiet', '--detach', 'sibling')
     provider = await mockProvider()
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       !/^(?:ANTHROPIC_|CLAUDE_CODE_(?:OAUTH_TOKEN|USE_|PLUGIN_DIRS)|CLAUDECODE$)/.test(key),
@@ -161,12 +167,19 @@ test('Claude Code records a confirmed fix and independent concurrent Bash tasks'
     assert.equal(failed?.isDone, true, 'the failing run did not finish')
     assert.equal(failed.counts.failed, 1, 'the failing test was not counted')
     assert.equal(failed.isFailed, true)
+    const other = getRun('other_worktree')
+    assert.equal(other?.counts.passed, 1)
+    assert.ok(failed.worktree && other.worktree)
+    assert.notEqual(other.worktree, failed.worktree)
+    assert.equal(other.fixedCount, undefined, 'a sibling worktree accidentally resolved the failure')
     const fixed = getRun('fixed')
     assert.equal(fixed?.isDone, true)
     assert.equal(fixed.commandKey, failed.commandKey)
     assert.equal(fixed.counts.passed, 1)
     assert.equal(fixed.counts.failed, 0)
     assert.equal(fixed.fixedCount, 1, 'the passing rerun did not confirm the fix')
+    assert.equal(fixed.worktree, failed.worktree)
+    assert.deepEqual(fixed.fixedFailures, [`${failed.startedAt}\n${failed.id}\n${failed.failures[0].name}`])
     assert.equal(fixed.bufferedBy, '| tail -20')
 
     const background = ['background_a', 'background_b'].map(getRun)

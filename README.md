@@ -30,9 +30,10 @@ Each failing test has a checkbox in the overview's **Failing now** list and in
 a run's detail. A passing rerun clears failures from the same test command,
 even if the surrounding shell commands or output destination changed. A later
 run in the same folder with the same runner can also clear individual tests
-that it reports as passed by name. Empty or truncated output leaves earlier
-failures in place. The action buttons work on the ticked tests, or on all of
-them when none is ticked:
+that it reports as passed by name. File-qualified pytest and Vitest results
+can match from different folders in the same worktree. Empty or truncated
+output leaves earlier failures in place. The action buttons work on the
+ticked tests, or on all of them when none is ticked:
 
 - **Fix in new session** writes a request into the message box asking Claude to
   start a new session to fix those tests, with each test's command, repository
@@ -42,10 +43,16 @@ them when none is ticked:
 - **Fix here** writes a prompt asking the current session to fix them; it is not
   sent until you send it.
 - **Copy** puts the list on the clipboard.
+- **Archive** hides the selected failures from **Failing now** and its fix
+  actions. **Archive all** hides every failure in the list. The original run
+  stays in history. Open **Archived failures** to restore a failure. A later
+  run that reports the same test as failing appears in **Failing now** again.
 
-A successful rerun that verifies a previously reported failure is labeled
-**Fixed**. When a rerun fixes a test and reports another failure, the monitor
-shows the number fixed alongside the failing result.
+A rerun in the same worktree automatically moves each verified fix from
+**Failing now** to **Archived failures**, where it is labeled **Fixed**. When
+a rerun fixes one test and reports another failure, the monitor archives the
+fix and leaves the other failure active. A test that fails again gets a new
+active entry.
 
 
 ## Install in Claude Code
@@ -161,11 +168,11 @@ against instrumented copies of the source and writes JSON and LCOV reports to
 `npm run test:coverage:strict` also requires 100% statement, function, and
 branch coverage.
 
-Run `npm run test:e2e` with Node.js 24.12 or later and Claude Code on your
-PATH to exercise the plugin through real Bash tool calls. The test uses an
-isolated Claude profile and a local model endpoint, so it runs without a
-Claude account or API key. It checks quoted commands, a confirmed test fix,
-and two overlapping background runs in one session.
+Run `npm run test:e2e` with Node.js 24.12 or later, Claude Code, and Git on
+your PATH to exercise the plugin through real Bash tool calls. The test uses
+an isolated Claude profile and a local model endpoint, so it runs without a
+Claude account or API key. It checks quoted commands, worktree isolation for
+verified fixes, and two overlapping background runs in one session.
 
 The [Claude plugin workflow](https://github.com/devsoftx/test-monitor/actions/workflows/claude-plugin.yml)
 runs on pull requests and pushes to `main`, and can also be run manually.
