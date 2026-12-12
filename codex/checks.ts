@@ -248,3 +248,45 @@ test('manual following records a named log and its final summary', async t => {
   assert.equal((await observe())[0]?.outcome, 'passed')
   assert.equal(store.list()[0]?.counts.passed, 1)
 })
+
+test('partial successful output cannot fix a test even when the shell exits zero', t => {
+  const { hook, store } = fixture(t)
+  hook('PostToolUse', 'pytest', { tool_response: 'FAILED tests/test_math.py::test_add\n1 failed in 0.1s' })
+  hook('PostToolUse', 'pytest', { tool_use_id: 'partial', tool_response: {
+    exit_code: 0, stdout: 'tests/test_math.py::test_add PASSED [ 10% ]',
+  } })
+  const partial = store.list()[0]!
+  assert.equal(partial.outcome, 'incomplete')
+  assert.equal(partial.fixedCount, undefined)
+})
+
+test('parallel sessions expose distinct log and pending output phases', async t => {
+  const { cwd, hook, store } = fixture(t)
+  const command = 'npm run build && pytest'
+  hook('PreToolUse', command)
+  hook('PostToolUse', command, { tool_response: { output: 'Building assets', session_id: 42 } })
+  hook('PreToolUse', 'pytest > second.log', { session_id: 'chat_2' })
+  writeFileSync(join(cwd, 'second.log'), 'collecting ...\n')
+  const runs = await observeRuns(store)()
+  assert.deepEqual(Object.fromEntries(runs.map(r => [r.sessionId, r.activity])), {
+    chat_1: 'Building', chat_2: 'Discovering tests',
+  })
+  assert.ok(runs.every(r => r.outcome === 'running'))
+})
+
+test('Codex archives on destination submission, expires drafts and prevents replay after restore', t => {
+  const { hook, store } = fixture(t)
+  hook('PostToolUse', 'pytest', { tool_response: 'FAILED tests/test_math.py::test_add\n1 failed in 0.1s' })
+  const run = store.list()[0]!
+  const names = [run.failures[0]!.name]
+  const ref = store.handoff(run.id, names, Date.now())
+  const prompt = 'Test Monitor handoff: ' + ref
+  hook('UserPromptSubmit', '', { prompt })
+  assert.equal(store.archived().length, 0)
+  hook('UserPromptSubmit', '', { prompt, session_id: 'fix' })
+  assert.equal(store.archived()[0]?.destination, 'fix')
+  store.archive(run.id, names, true)
+  hook('UserPromptSubmit', '', { prompt, session_id: 'other' })
+  store.accept(store.handoff(run.id, names, 0), 'other', Date.now())
+  assert.equal(store.archived().length, 0)
+})

@@ -6,7 +6,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { liveLines } from '../hooks/charts.ts'
 import { describe, sum } from '../hooks/parse.ts'
 import { stopwatch } from '../hooks/format.ts'
-import { failingOf, herePrompt } from '../hooks/fix.ts'
+import { insights } from '../hooks/insights.ts'
+import { archiveKey, failingNow, fixedFailureKeys, recurringKeys, failingOf, herePrompt } from '../hooks/fix.ts'
 import { outputNotice, progressOf } from '../hooks/runs.ts'
 import { addLog, observeRuns } from './monitor.ts'
 import { openStore } from './store.ts'
@@ -31,8 +32,8 @@ function presentation(run: CodexRun, now: number) {
     : undefined
   return {
     id: run.id, label: run.label, command: run.command, workspace: run.workspace,
-    project: run.project, branch: run.branch, outcome: run.outcome, counts: run.counts, fixedCount: run.fixedCount,
-    count: sum(run.counts), startedAt: run.startedAt,
+    current: !!run.sessionId && run.sessionId === process.env.CODEX_THREAD_ID, sessionId: run.sessionId, agent: run.agentLabel, project: run.project, branch: run.branch, outcome: run.outcome, counts: run.counts, fixedCount: run.fixedCount,
+    long: (run.endedAt ?? now) - run.startedAt >= 60000, count: sum(run.counts), startedAt: run.startedAt,
     elapsed: run.duration ?? stopwatch((run.endedAt ?? now) - run.startedAt),
     summary: run.summary ?? (sum(run.counts) ? describe(run.counts) : undefined),
     fraction, isEstimate, outputNotice: outputNotice(run, now), failures: run.failures, chart,
@@ -40,7 +41,7 @@ function presentation(run: CodexRun, now: number) {
   }
 }
 
-async function body(request: IncomingMessage): Promise<{ path?: unknown; id?: unknown; selected?: unknown }> {
+async function body(request: IncomingMessage): Promise<{ path?: unknown; id?: unknown; selected?: unknown; action?: unknown }> {
   const parts: Buffer[] = []
   let size = 0
   for await (const chunk of request) {
@@ -57,6 +58,7 @@ function json(response: ServerResponse, status: number, value: unknown) {
 }
 
 export function serveDashboard(cwd = process.cwd()): Promise<{ url: string; close: () => void }> {
+  const { version } = JSON.parse(readFileSync(new URL('../.codex-plugin/plugin.json', import.meta.url), 'utf8'))
   const assets = new Map(Object.entries(ASSETS).map(([path, [file, type]]) =>
     [path, { type, data: readFileSync(new URL(`./web/${file}`, import.meta.url)) }] as const,
   ))
@@ -85,7 +87,24 @@ export function serveDashboard(cwd = process.cwd()): Promise<{ url: string; clos
         pending ??= observe().finally(() => { pending = undefined })
         const runs = await pending
         const now = Date.now()
-        return json(response, 200, { runs: runs.map(run => presentation(run, now)) })
+        const archived = new Map(store.archived().map(a => [JSON.stringify([a.run, a.name]), a.destination]))
+        const fixed = fixedFailureKeys(runs)
+        const recurring = recurringKeys(runs)
+        const active = new Set(failingNow(runs).map(archiveKey))
+        const rows = runs.map(run => ({
+          ...presentation(run, now),
+          failures: failingOf(run).map(item => {
+            const key = JSON.stringify([run.id, item.failure.name])
+            const destination = archived.get(key)
+            const state = fixed.has(archiveKey(item)) ? 'Fixed' : destination ? 'Assigned'
+              : archived.has(key) ? 'Archived' : active.has(archiveKey(item)) ? 'Failing now' : 'Historical'
+            const retry = runs.some(r => !r.isDone && r.startedAt > run.startedAt &&
+              (destination ? r.sessionId === destination : r.commandKey && r.commandKey === run.commandKey))
+            return { ...item.failure, state, destination, retry, recurring: recurring.has(archiveKey(item)) }
+          }),
+        }))
+        const host = process.env.TERM_PROGRAM === 'vscode' ? 'vscode' : 'desktop'
+        return json(response, 200, { runs: rows, health: insights(runs), host, version })
       }
       if (request.method === 'POST' && path === '/api/follow') {
         try {
@@ -98,14 +117,26 @@ export function serveDashboard(cwd = process.cwd()): Promise<{ url: string; clos
         }
       }
       if (request.method === 'POST' && path === '/api/fix') {
-        const { id, selected } = await body(request)
+        const { id, selected, action } = await body(request)
         pending ??= observe().finally(() => { pending = undefined })
-        const run = (await pending).find(item => item.id === id)
+        const records = await pending
+        const run = records.find(item => item.id === id)
         if (!run?.failures.length || !Array.isArray(selected)) return json(response, 404, { error: 'No failing tests found.' })
         const picked = new Set(selected)
-        const failures = failingOf(run).filter(item => !picked.size || picked.has(item.failure.name))
+        const archived = new Set(store.archived().filter(a => a.run === id).map(a => a.name))
+        const active = new Set(failingNow(records).map(archiveKey))
+        const fixed = fixedFailureKeys(records)
+        const failures = failingOf(run).filter(item => (!picked.size || picked.has(item.failure.name)) &&
+          !fixed.has(archiveKey(item)) && (action === 'restore' ? archived.has(item.failure.name)
+            : !archived.has(item.failure.name) && active.has(archiveKey(item))))
         if (!failures.length) return json(response, 404, { error: 'The selected failures are no longer available.' })
-        const prompt = herePrompt(failures)
+        const names = failures.map(item => item.failure.name)
+        if (action === 'archive' || action === 'restore') {
+          store.archive(run.id, names, action === 'restore')
+          return json(response, 200, { updated: names.length })
+        }
+        const prompt = herePrompt(failures) + (action === 'new'
+          ? '\n\nTest Monitor handoff: ' + store.handoff(run.id, names, Date.now()) : '')
         const query = new URLSearchParams({ prompt, path: run.workspace })
         const url = `codex://new?${query}`
         return json(response, 200, { prompt, url: url.length <= 8000 ? url : null })

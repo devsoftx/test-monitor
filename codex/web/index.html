@@ -10,8 +10,10 @@
 <body>
   <main>
     <header class="toolbar">
-      <h1>Test Monitor</h1>
+      <h1>Test Monitor <small class="muted" id="version"></small></h1>
       <div class="actions">
+        <label>Theme <select id="theme"><option value="auto">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <label>Alerts <select id="alerts"><option value="long">Over 1 min</option><option value="failed">Failures</option><option value="all">All</option><option value="off">Off</option></select></label>
         <button id="open-follow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 12 7-12 7z"/></svg>Follow log</button>
         <button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6m2-11v5h-5"/></svg>Refresh</button>
       </div>
@@ -29,6 +31,7 @@
       </dl>
       <div class="chart" id="live-chart"></div>
     </section>
+    <details class="panel health"><summary>Test health · all workspaces</summary><div id="health"></div></details>
     <div class="columns">
       <section class="panel runs" aria-labelledby="runs-heading">
         <h2 id="runs-heading">Runs</h2>
@@ -44,6 +47,11 @@
             </select>
           </label>
           <label>Workspace <select id="filter-workspace"><option value="">All workspaces</option></select></label>
+          <label>Project <select id="project"></select></label>
+          <label>Branch <select id="branch"></select></label>
+          <label>Session <select id="sessionId"></select></label>
+          <label>Agent <select id="agent"></select></label>
+          <label>Failures <select id="failure-state"><option value="">All</option><option>Failing now</option><option>Assigned</option><option>Archived</option><option>Fixed</option></select></label>
         </div>
         <div class="table-scroll">
           <table>
@@ -72,6 +80,8 @@
   </dialog>
   <template id="fix-actions">
     <div class="actions">
+      <button data-action="archive">Archive</button>
+      <button data-action="restore">Restore</button>
       <button data-action="copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="6" width="12" height="15" rx="2"/><path d="M16 6V3H4v14h4"/></svg>Copy fix prompt</button>
       <button class="primary" data-action="new"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-10 10m8 0v8H3V5h8"/></svg>Fix in new chat</button>
     </div>

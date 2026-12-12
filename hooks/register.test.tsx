@@ -219,6 +219,56 @@ test('failing tests can be ticked, and the ticked ones sent to a new session', a
   await ui.unmount()
 })
 
+test('archives a selected failure only after a different session accepts its fix brief', async ($, on) => {
+  engine(on, 'FAIL src/math.test.js\n  ✕ broken addition (5 ms)\n  ✕ broken subtraction (5 ms)\nTests:       2 failed, 2 total')
+  let session = 'original-session'
+  let draft = ''
+  let isFilled = false
+  let isBlocked = false
+  on('session.id', () => ({ value: session }))
+  on('prompt.fill', (_, event) => { draft = event.text; return { isFilled } })
+  on('prompt.submit', (_, event) => isBlocked ? { drop: 'Rejected prompt' } : { text: event.text })
+  const submit = (text = draft) => $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as Parameters<typeof $.prompt.submit>[0])
+  await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'handoff-run' })
+
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  const picks = (await view.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('now-pick-'))
+  const active = async () => (await view.find({ type: 'Text', text: /^Failing now/ }))?.text
+  await view.press({ key: picks[0]?.key ?? '' })
+  await view.press({ key: 'now-session' })
+  expect(draft).toContain('Test Monitor handoff:')
+  session = 'fix-session'
+  await submit()
+  expect(await active()).toBe('Failing now · 2') // The composer refused this draft.
+
+  session = 'original-session'
+  isFilled = true
+  await view.press({ key: 'now-session' })
+  expect(draft).toContain('broken addition')
+  expect(draft).not.toContain('broken subtraction')
+  expect(await active()).toBe('Failing now · 2')
+  await submit()
+  expect(await active()).toBe('Failing now · 2')
+
+  session = 'fix-session'
+  isBlocked = true
+  await submit()
+  expect(await active()).toBe('Failing now · 2')
+  isBlocked = false
+  await submit('An unrelated prompt')
+  expect(await active()).toBe('Failing now · 2')
+  await submit()
+  expect(await active()).toBe('Failing now · 1')
+  expect(await view.find({ type: 'Text', text: 'broken addition' })).toBe(undefined)
+  expect(await view.find({ type: 'Text', text: 'broken subtraction' })).toBeDefined()
+  await view.press({ key: 'archive-toggle' })
+  expect(await view.find({ type: 'Text', text: 'broken addition' })).toBeDefined()
+  await view.press({ key: 'archive-restore' })
+  await submit()
+  expect(await active()).toBe('Failing now · 2')
+  await view.unmount()
+})
+
 test('Failing now archives selected occurrences, omits them from fix prompts, and can restore them', async ($, on) => {
   const archivedName = 'broken addition'
   const activeName = 'broken subtraction'
@@ -468,14 +518,21 @@ test('a buffered background command shows the pipe and an elapsed-time estimate 
   })
   await $.tool.call({ tool: 'Bash', command: 'pytest -q -rfE -p no:cacheprovider tests', tool_use_id: 'prior' })
   await $.tool.call({ tool: 'Bash', command: 'pytest -q tests 2>&1 | tail -20', tool_use_id: 'buffered', run_in_background: true })
+  expect(lines.at(-1)).toContain('Test command running')
   expect(lines.at(-1)).toContain('Output held by | tail -20')
   expect(lines.at(-1)).toContain('~25%')
 
   const above = await $.ui.mount({ ...band, surface: 'desktop' })
   expect((await above.find({ type: 'Text', text: /~25%/ }))?.text).toContain('~25%')
   expect((await above.find({ type: 'Text', text: /held by \| tail -20/ }))?.text).toContain('Counts arrive')
-  await above.press({ key: 'band-open' })
+  expect(await above.find({ type: 'Text', text: /^✓ 0$/ })).toBe(undefined)
   const main = await $.ui.mount({ ...pane(120), surface: 'desktop' })
+  expect(await main.find({ type: 'Text', text: 'Test command running' })).toBeDefined()
+  expect((await main.find({ type: 'Text', text: /0:10 elapsed/ }))?.text).toContain('0:10 elapsed')
+  expect(await main.find({ type: 'Text', text: '0 passed' })).toBe(undefined)
+
+  await above.press({ key: 'band-open' })
+  expect(await main.find({ type: 'Text', text: 'Test command running' })).toBeDefined()
   expect((await main.find({ type: 'Text', text: /held by \| tail -20/ }))?.text).toContain('Counts arrive')
   await main.unmount()
   await above.unmount()
@@ -693,3 +750,76 @@ test('transient engine read and write errors leave the local run visible', async
   await survey.unmount()
 })
 
+
+test('foreground build output without results is incomplete and excluded from successful runs', async ($, on) => {
+  engine(on, 'Building assets')
+  await $.tool.call({ tool: 'Bash', command: 'npm run build && pytest', tool_use_id: 'build' })
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect(await view.find({ type: 'Text', text: /^Incomplete$/ })).toBeDefined()
+  expect(await view.find({ type: 'Text', text: /0 of 0 runs successful/ })).toBeDefined()
+  await view.unmount()
+})
+
+test('the live card shows activity for each concurrent background command', async ($, on) => {
+  engine(on, '')
+  on('tool.run', { tool: 'Bash' }, (_, e) => ({ result: {
+    stdout: '', stderr: '', interrupted: false, backgroundTaskId: e.tool_use_id, backgroundOutputPath: '/tmp/' + e.tool_use_id,
+  } }))
+  for (const id of ['first', 'second']) {
+    await $.tool.call({ tool: 'Bash', command: 'pytest ' + id, tool_use_id: id, run_in_background: true })
+  }
+  const view = await $.ui.mount({ ...pane(100), surface: 'desktop' })
+  expect(await view.find({ type: 'Text', text: /pytest first.*Test command running/ })).toBeDefined()
+  await view.unmount()
+})
+
+test('VS Code uses compact native controls, switches filters and shows peer activity until expiry', async ($, on) => {
+  const clock = mock.clock(on, { now: 100_000 })
+  const local = newRun('local', 'Local suite', 91_000, { sessionId: 'mine', isDone: true, framework: 'pytest',
+    counts: { passed: 1, failed: 0, skipped: 0, errored: 0 }, cwd: '/one', worktree: '/one' })
+  const peer = newRun('peer', 'Parallel suite', 92_000, { sessionId: 'theirs', worktree: '/two' })
+  mock.store(on, { 'run:local': local, 'live:theirs': { at: 100_000, entries: [peer] } })
+  on('session.id', () => ({ value: 'mine' }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/one', surface: 'vscode', isInteractive: true })
+  await clock.advance(8000)
+  const view = await $.ui.mount({ ...pane(52), surface: 'vscode' })
+  expect(await view.find({ type: 'Button', key: 'open-peer' })).toBeDefined()
+  expect((await view.find({ type: 'Button', key: 'window-day' }))?.props.label).toBe('24h')
+  expect((await view.findAll({ type: 'Box' })).filter(box => box.props.backgroundColor)).toHaveLength(0)
+  await view.press({ key: 'health' })
+  expect(await view.find({ type: 'Text', text: /1\/1 runs passed/ })).toBeDefined()
+  await view.press({ key: 'notifications' })
+  expect((await view.find({ type: 'Button', key: 'notifications' }))?.props.label).toBe('Alerts · failed')
+  await view.press({ key: 'scope-worktree' })
+  expect(await view.find({ type: 'Button', key: 'open-local' })).toBe(undefined)
+  await view.press({ key: 'scope-worktree' })
+  await view.press({ key: 'scope-worktree' })
+  await clock.advance(40_000)
+  expect(await view.find({ type: 'Button', key: 'open-peer' })).toBe(undefined)
+  await view.unmount()
+})
+
+test('history eviction removes obsolete archives and expires abandoned fix drafts', async ($, on) => {
+  const at = 200_000
+  mock.clock(on, { now: at })
+  const records = Array.from({ length: 301 }, (_, i) => newRun('test-' + i, 'Suite', at - i, {
+    isDone: true, isFailed: true, failures: [{ name: 'test' }],
+  }))
+  const name = archiveKey(failingOf(records[300]!)[0]!)
+  let saved: unknown
+  on('store.set', { key: 'archived-failures' }, (_, event, next) => {
+    saved = event.value
+    return next(event)
+  })
+  mock.store(on, {
+    ...Object.fromEntries(records.map(r => ['run:' + r.id, r])),
+    'archived-failures': { failures: [name], assigned: { [name]: 'fix' },
+      handoffs: { expired: { source: 'original', failures: [name], expires: at - 1 } } },
+  })
+  on('command.register', () => ({ value: { command: 'test-monitor' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  expect(saved).toEqual([])
+})

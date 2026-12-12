@@ -29,20 +29,31 @@ async function main(args: string[]) {
     try { console.log(`Following ${addLog(store, options[0]!).path}`) } finally { store.close() }
     return
   }
-  if (command === 'list' && options.every(option => option === '--all')) {
+  if ((command === 'status' || command === 'list') && options.every(option => option === '--all')) {
     const { observeRuns, sourceFor } = await import('./monitor.ts')
     const { openStore } = await import('./store.ts')
     const store = openStore()
     try {
       const workspace = options.includes('--all') ? undefined : sourceFor(process.cwd()).workspace
       const runs = await observeRuns(store)(workspace)
+      if (command === 'status') {
+        const { statusLine } = await import('../hooks/runs.ts')
+        const { shorten } = await import('../hooks/command.ts')
+        const width = process.stdout.columns ?? 100
+        console.log(runs.slice(0, 20).map(r => {
+          const info = [r.branch ?? r.project, r.label].filter(Boolean).join(' · ').replace(/[\x00-\x1f\x7f]/g, '')
+          const status = statusLine([r], Date.now()) ?? r.outcome
+          return shorten(info, width) + '\n  ' + status
+        }).join('\n') || 'No test runs yet.')
+        return
+      }
       console.log(JSON.stringify(runs.map(({ logAtStart, samples, ...run }) => run), null, 2))
     } finally {
       store.close()
     }
     return
   }
-  console.log('Usage: node codex/main.ts dashboard | list [--all] | follow <log-path>')
+  console.log('Usage: node codex/main.ts dashboard | status [--all] | list [--all] | follow <log-path>')
   if (command && command !== '--help') process.exitCode = 1
 }
 

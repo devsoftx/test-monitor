@@ -1,7 +1,10 @@
+import { report } from './reports'
 import type { Counts, Failure } from '../types'
 
 /** What one read of a test log says. */
 export type Parsed = {
+  activity?: string
+  partial?: true
   framework: string
   label: string
   language: string
@@ -1350,9 +1353,16 @@ const RTK_TRUNCATION = /^\[RTK:PASSTHROUGH\] Output truncated\b/
 
 /** Reads a whole test log: stateless, so a reload or a reread gives the same answer. */
 export function parseLog(text: string, command?: string, hint?: string): Parsed {
-  const clean = text.replace(ANSI, '')
-  const fw = detect(clean, command, hint)
-  const t: Tally = {
+  return createParser(command, hint)(text)
+}
+
+/** Feed complete lines once. Preview the unfinished last line on a detached tally. */
+export function createParser(command?: string, hint?: string) {
+  let fw = detect('', command, hint)
+  let pending = ''
+  let document = ''
+  let first = true
+  const newTally = (): Tally => ({
     live: zero(),
     bulk: zero(),
     suites: { passed: 0, failed: 0 },
@@ -1361,21 +1371,36 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
     isDone: false,
     isFailed: false,
     seen: new Set(),
-  }
-  for (const raw of clean.split('\n')) {
+  })
+  let t = newTally()
+  let activity: string | undefined
+  let exitOnly = false
+  function consume(raw: string) {
     // A runner that redraws a line with \r leaves its last state last.
     const line = (raw.replace(/\r$/, '').split('\r').at(-1) ?? '').trimEnd()
-    if (!line) continue
+    if (!line) return
     if (RTK_TRUNCATION.test(line)) {
       t.isTruncated = true
-      continue
+      return
     }
+    if (/^\s*(?:installing (?:dependencies|packages|collected packages)|resolving dependencies|npm (?:ci|install)\b)/i.test(line)) activity = 'Installing dependencies'
+    else if (/^\s*(?:building\b|compiling\b|vite v\S+ building|> .*\bbuild$)/i.test(line)) activity = 'Building'
+    else if (/^\s*(?:collecting \.\.\.|collected \d+ items?|discovering tests)/i.test(line)) {
+      // A reused log may contain the previous suite's summary before this collection.
+      if (t.isDone) {
+        t = newTally()
+        exitOnly = false
+      }
+      activity = 'Discovering tests'
+    } else if (/^\s*(?:generating (?:coverage|report)|writing (?:coverage|report))/i.test(line)) activity = 'Generating reports'
+    else if (/^\s*(?:running \d+ tests?|starting test execution)/i.test(line)) activity = 'Running tests'
     const exit = EXIT.exec(line)
     if (exit) {
+      exitOnly = !t.isDone
       t.exitCode = num(exit[1])
       t.isDone = true
       if (t.exitCode !== 0) t.isFailed = true
-      continue
+      return
     }
     for (const [re, apply] of fw.rules) {
       const m = re.exec(line)
@@ -1385,7 +1410,32 @@ export function parseLog(text: string, command?: string, hint?: string): Parsed 
       }
     }
   }
-  return finish(fw, t)
+  return (chunk: string): Parsed => {
+    if (first && chunk.trimStart().startsWith('{') && !chunk.includes('"Action":')) document = chunk
+    else if (document) document += chunk
+    if (chunk.trim()) first = false
+    if (document && document.trimEnd().endsWith('}')) {
+      const parsed = report(document)
+      if (parsed) return parsed
+    }
+    const clean = (pending + chunk).replace(ANSI, '')
+    if (fw === generic) fw = detect(clean, command)
+    const lines = clean.split('\n')
+    pending = lines.pop()!
+    for (const line of lines) consume(line)
+    const saved = { t, activity, exitOnly }
+    if (pending) {
+      t = { ...t, live: { ...t.live }, bulk: { ...t.bulk }, suites: { ...t.suites },
+        failures: t.failures.map(f => ({ ...f })), passes: new Set(t.passes), seen: new Set(t.seen) }
+      consume(pending)
+    }
+    const result = finish(fw, t)
+    result.failures = t.failures.map(f => ({ ...f }))
+    if (exitOnly && t.percent !== 100) result.partial = true
+    if (activity && (!sum(result.counts) || activity === 'Generating reports')) result.activity = activity
+    ;({ t, activity, exitOnly } = saved)
+    return result
+  }
 }
 
 function finish(fw: Framework, t: Tally): Parsed {
