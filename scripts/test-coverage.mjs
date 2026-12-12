@@ -111,7 +111,7 @@ function run(command, args, options = {}) {
 }
 
 try {
-  for (const file of ['.claude-plugin/plugin.json', 'types/index.d.ts', 'package.json']) copy(file)
+  for (const file of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'types/index.d.ts', 'package.json']) copy(file)
   for (const directory of ['hooks', 'codex']) {
     for (const entry of readdirSync(join(root, directory), { recursive: true, withFileTypes: true })) {
       if (!entry.isFile()) continue

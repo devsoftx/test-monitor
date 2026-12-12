@@ -4,8 +4,13 @@ import type { BuiltinToolResults, Color, EngineInterface, Register, RenderChildr
 import type { Filter, Page, Run } from '../types'
 import { bar, blocks, COLORS, donut, liveLines, rates, ring, runBars, span, sparkline, throughput } from './charts'
 import type { LivePoint } from './charts'
+import { scanLog } from './stream'
+import type { Streams } from './stream'
+import { heartbeat, HEARTBEAT } from './live'
+import { insights, modes, shouldNotify } from './insights'
+import type { Notice } from './insights'
 import { findTestCommand, shorten } from './command'
-import { archiveKey, copyText, currentFailures, failingNow, failingOf, fixedFailureKeys, herePrompt, newSessionPrompt, verifiedFixes } from './fix'
+import { archiveKey, copyText, currentFailures, failingNow, failingOf, fixedFailureKeys, herePrompt, newSessionPrompt, recurringKeys, verifiedFixes } from './fix'
 import type { Failing } from './fix'
 import { ago, basename, compact, stamp, stopwatch } from './format'
 import { dot, languageBadge, metaIcon, statusIcon } from './icons'
@@ -19,6 +24,11 @@ import {
   finishMissing,
   fixedSummary,
   follow,
+  logStart,
+  logOffset,
+  pollRuns,
+  pollDue,
+  settle,
   hasTestOutput,
   expectedDuration,
   expectedTotal,
@@ -30,7 +40,7 @@ import {
   isRun,
   matches,
   newRun,
-  readLog,
+  runCountHeading,
   statusOf,
   TICK_MS,
 } from './runs'
@@ -38,8 +48,7 @@ import {
 const PANE = 'test-monitor'
 const TITLE = 'Test Monitor'
 const MAX_RUNS = 30
-// A run this long has likely been left to itself: say on the desktop when it ends.
-const NOTIFY_AFTER_MS = 60_000
+const NOTICE_KEY = 'notification-mode'
 const STORE_PREFIX = 'run:'
 const ARCHIVE_STORE_KEY = 'archived-failures'
 const HISTORY_MAX = 300
@@ -55,6 +64,7 @@ async function openPane($: EngineInterface) {
 // Change a tag when its value's fields change incompatibly: a stored value
 // outlives a reload. Fields added as optional keep the tag.
 const runs = atom({ plugin: 'test-monitor', key: 'runs' } as const, [] as Run[], { shape: 'runs-1' })
+const peers = atom({ plugin: 'test-monitor', key: 'peers' } as const, [] as Run[], { shape: 'peers-1' })
 const active = atom({ plugin: 'test-monitor', key: 'active' } as const, '', { shape: 'active-1' })
 const clock = atom({ plugin: 'test-monitor', key: 'now' } as const, 0, { shape: 'now-1' })
 const filter = atom(
@@ -87,32 +97,68 @@ function archiveKeys(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : []
 }
 
+type Handoff = { source: string; failures: string[]; expires?: number }
+type Archive = { failures: Set<string>; handoffs: Map<string, Handoff>; assigned: Map<string, string> }
+
+function archiveFrom(value: unknown): Archive {
+  const saved = value as { failures?: unknown; assigned?: Record<string, string>; handoffs?: Record<string, Partial<Handoff>> } | undefined
+  const handoffs = new Map<string, Handoff>()
+  for (const [reference, pending] of Object.entries(saved?.handoffs ?? {})) {
+    const failures = archiveKeys(pending?.failures)
+    if (typeof pending?.source === 'string' && failures.length) handoffs.set(reference, { source: pending.source, failures, expires: pending.expires })
+  }
+  return { failures: new Set(archiveKeys(Array.isArray(value) ? value : saved?.failures)), handoffs, assigned: new Map(Object.entries(saved?.assigned ?? {})) }
+}
+
 async function readArchive($: EngineInterface): Promise<ReadonlySet<string>> {
   await read($, archiveRevision)
-  return new Set(archiveKeys(await $.store.get(ARCHIVE_STORE_KEY).catch(() => undefined)))
+  return archiveFrom(await $.store.get(ARCHIVE_STORE_KEY).catch(() => undefined)).failures
+}
+
+async function updateArchive($: EngineInterface, change: (archive: Archive) => boolean): Promise<boolean> {
+  try {
+    // Commit the archive and pending handoffs together, even when several sessions share the store.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { value, version } = await $.store.get(ARCHIVE_STORE_KEY, { isVersioned: true })
+      const archive = archiveFrom(value)
+      const now = await $.clock.now()
+      let pruned = false
+      for (const [ref, pending] of archive.handoffs) {
+        if (pending.expires && pending.expires <= now) pruned = archive.handoffs.delete(ref)
+      }
+      if (!change(archive) && !pruned) return true
+      const failures = [...archive.failures]
+      const next = archive.handoffs.size || archive.assigned.size
+        ? { failures, assigned: Object.fromEntries(archive.assigned), handoffs: Object.fromEntries(archive.handoffs) }
+        : failures
+      if (!(await $.store.set(ARCHIVE_STORE_KEY, next, { ifVersion: version })).isSet) continue
+      await update($, archiveRevision, revision => revision + 1).catch(() => undefined)
+      return true
+    }
+  } catch {
+    // The store can reject writes when it is busy or full.
+  }
+  return false
 }
 
 async function changeArchive($: EngineInterface, items: readonly Failing[], shouldArchive: boolean): Promise<void> {
   const keys = items.map(archiveKey)
-  try {
-    // One compare-and-set preserves changes from other sessions and saves the selection together.
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const { value, version } = await $.store.get(ARCHIVE_STORE_KEY, { isVersioned: true })
-      const next = new Set(archiveKeys(value))
-      for (const key of keys) {
-        if (shouldArchive) next.add(key)
-        else next.delete(key)
+  const saved = await updateArchive($, archive => {
+    for (const key of keys) {
+      if (shouldArchive) archive.failures.add(key)
+      else {
+        archive.failures.delete(key)
+        archive.assigned.delete(key)
       }
-      if (!(await $.store.set(ARCHIVE_STORE_KEY, [...next], { ifVersion: version })).isSet) continue
-      const picked = new Set(items.map(item => item.key))
-      await update($, selected, list => list.filter(key => !picked.has(key)))
-      await update($, archiveRevision, revision => revision + 1)
-      return
     }
-  } catch {
-    // The next render can recover a saved archive if the UI update itself failed.
+    return true
+  })
+  if (!saved) {
+    $.ui.toast('Could not save the failure archive. Try again.')
+    return
   }
-  $.ui.toast('Could not save the failure archive. Try again.')
+  const picked = new Set(items.map(item => item.key))
+  await update($, selected, list => list.filter(key => !picked.has(key)))
 }
 
 /** Keeps a finished run where every session's pane can find it. */
@@ -132,9 +178,19 @@ async function recall($: EngineInterface): Promise<void> {
     const value = await $.store.get(key).catch(() => undefined)
     if (isRun(value)) found.push(value)
   }
-  if (!found.length && keys.length <= HISTORY_MAX) return
-  const merged = [...found, ...(await read($, history))].sort((a, b) => b.startedAt - a.startedAt)
-  for (const old of merged.slice(HISTORY_MAX)) await $.store.delete(`${STORE_PREFIX}${old.id}`).catch(() => undefined)
+  const merged = [...new Map([...found, ...(await read($, history))].map(r => [r.id, r])).values()].sort((a, b) => b.startedAt - a.startedAt)
+  const removed = merged.slice(HISTORY_MAX)
+  await updateArchive($, archive => {
+    let changed = false
+    for (const old of removed) for (const item of failingOf(old)) {
+      const key = archiveKey(item)
+      archive.assigned.delete(key)
+      changed = archive.failures.delete(key) || changed
+    }
+    return changed
+  })
+  if (!found.length && !removed.length) return
+  for (const old of removed) await $.store.delete(`${STORE_PREFIX}${old.id}`).catch(() => undefined)
   await update($, history, () => merged.slice(0, HISTORY_MAX))
 }
 
@@ -165,11 +221,14 @@ async function commit($: EngineInterface, change: (list: Run[]) => Run[]): Promi
     const result = r.isTruncated ? 'Output truncated by RTK' : r.summary ?? describe(r.counts)
     const detail = [fixedSummary(r), result].filter(Boolean).join(' · ')
     const text = `${status.glyph} ${who}${r.frameworkLabel}, ${r.isInterrupted ? 'stopped: ' : ''}${detail}`
-    $.ui.toast(text)
-    if ((r.endedAt ?? 0) - r.startedAt >= NOTIFY_AFTER_MS) {
+    const mode = await $.store.get(NOTICE_KEY).catch(() => undefined) as Notice | undefined
+    if (mode !== 'off' && (mode !== 'failed' || r.isFailed)) $.ui.toast(text)
+    if (shouldNotify(mode ?? 'long', r)) {
       const title = r.outputMissing ? 'Agent test output not found'
         : r.isTruncated ? 'Agent test output truncated'
+        : r.isInterrupted ? 'Agent tests interrupted'
         : r.isFailed ? 'Agent tests failed'
+        : status.key === 'missing' ? 'Agent test results incomplete'
         : status.word === 'Fixed' ? 'Agent tests fixed' : 'Agent tests passed'
       void $.ui.notify(text, { title }).catch(() => undefined)
     }
@@ -183,12 +242,48 @@ async function commit($: EngineInterface, change: (list: Run[]) => Run[]): Promi
  * starts a session on the person's own words alone.
  */
 async function askForSession($: EngineInterface, items: Failing[]): Promise<void> {
-  const filled = await $.prompt.fill({ text: newSessionPrompt(items), mode: 'replace' })
-  $.ui.toast(filled.isFilled ? 'Press Enter to start a session that fixes them' : 'The message box could not take the request')
+  let handoff: string | undefined
+  try {
+    const source = await $.session.id()
+    const now = await $.clock.now()
+    const reference = `${now.toString(36)}-${Math.random().toString(36).slice(2)}`
+    const failures = items.map(archiveKey)
+    const saved = await updateArchive($, archive => {
+      archive.handoffs.set(reference, { source, failures, expires: now + 86_400_000 })
+      return true
+    })
+    if (saved) handoff = reference
+  } catch {
+    // A fix brief can still be sent when the store is unavailable.
+  }
+  const filled = await $.prompt.fill({ text: newSessionPrompt(items, handoff), mode: 'replace' }).catch(() => undefined)
+  if (filled?.isFilled) {
+    $.ui.toast(handoff ? 'Press Enter to start a session that fixes them' : 'Press Enter to send the brief. The failures can be archived manually.')
+    return
+  }
+  if (handoff) await updateArchive($, archive => archive.handoffs.delete(handoff))
+  $.ui.toast('The message box could not take the request')
+}
+
+async function archiveHandoff($: EngineInterface, text: string): Promise<void> {
+  const reference = /^Test Monitor handoff: ([a-z0-9]+-[a-z0-9]+)\s*$/m.exec(text)?.[1]
+  if (!reference) return
+  const destination = await $.session.id()
+  const saved = await updateArchive($, archive => {
+    const handoff = archive.handoffs.get(reference)
+    if (!handoff || handoff.source === destination) return false
+    for (const key of handoff.failures) {
+      archive.failures.add(key)
+      archive.assigned.set(key, destination)
+    }
+    archive.handoffs.delete(reference)
+    return true
+  })
+  if (!saved) $.ui.toast('Could not save the failure archive. Try again.')
 }
 
 async function upsert($: EngineInterface, run: Run): Promise<void> {
-  await commit($, list => [run, ...list.filter(r => r.id !== run.id)].slice(0, MAX_RUNS))
+  await commit($, list => [run, ...list.filter(r => r.id !== run.id)].filter((r, i) => i < MAX_RUNS || !r.isDone))
 }
 
 async function patch($: EngineInterface, id: string, change: (r: Run) => Run): Promise<void> {
@@ -199,7 +294,7 @@ async function backgroundEnded($: EngineInterface, id: string, status: string, t
   if (!['completed', 'failed', 'killed'].includes(status)) return
   const run = (await read($, runs)).find(r => r.backgroundTaskId === id && (!toolUseId || r.id === toolUseId))
   if (!run || run.isDone) return
-  const finished = await follow($, run, await $.clock.now(), true, status === 'killed')
+  const finished = await follow($, run, await $.clock.now(), true, status === 'killed', status === 'failed')
   await patch($, run.id, () => finished)
 }
 
@@ -242,17 +337,22 @@ export const register: Register = on => {
     let isBusy = false
     let lastClock = 0
     let lastRecall = now
+    const owner = await $.session.id().catch(() => '')
+    let lastBeat = -Infinity
+    let publishing = false
+    const streams: Streams = new Map()
     const tick = async () => {
       if (isBusy) return
       isBusy = true
       try {
         const at = await $.clock.now()
         const list = await read($, runs)
+        for (const id of streams.keys()) if (!list.some(r => !r.isDone && r.id === id)) streams.delete(id)
         if (list.some(r => !r.isDone)) {
           const checked = new Map<string, { before: Run; after: Run }>()
-          for (const r of list) {
-            if (!r.isDone) checked.set(r.id, { before: r, after: await follow($, r, at) })
-          }
+          await pollRuns(list.filter(r => !r.isDone && pollDue(r, at)), async r => {
+            checked.set(r.id, { before: r, after: await follow($, r, at, false, false, false, streams) })
+          })
           await commit($, latest => latest.map(r => {
             const result = checked.get(r.id)
             return result && !r.isDone && result.before.checkedAt === r.checkedAt && result.before.isLive === r.isLive &&
@@ -265,9 +365,24 @@ export const register: Register = on => {
           await update($, clock, () => at)
           lastClock = at
         }
+        if (owner && at - lastBeat >= HEARTBEAT) {
+          const local = await read($, runs)
+          const remote = await heartbeat($, owner, local, at, publishing).catch(() => undefined)
+          if (remote) {
+            const previous = await read($, peers)
+            if (previous.length || remote.length) {
+              await update($, peers, () => remote)
+              await update($, clock, () => at)
+              if (previous.some(old => !remote.some(r => r.id === old.id))) lastRecall = -Infinity
+            }
+            publishing = local.some(r => !r.isDone)
+            lastBeat = at
+          }
+        }
         if (at - lastRecall >= HISTORY_EVERY_MS) {
           lastRecall = at
           await recall($).catch(() => undefined)
+          await update($, archiveRevision, revision => revision + 1)
         }
       } finally {
         isBusy = false
@@ -296,6 +411,16 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command || !e.text.includes('Test Monitor handoff:') || !['composer', 'bridge', 'sdk', 'coordinator'].includes(e.origin.kind)) return next(e)
+    const submitted = next(e)
+    const archive = submitted.then(accepted => accepted.text ? archiveHandoff($, accepted.text) : undefined).catch(() => undefined)
+    // A short headless session can exit as soon as its response arrives.
+    if (e.origin.kind === 'sdk') $.session.waitUntil(archive, { label: 'archive the test handoff' })
+    await archive
+    return submitted
+  })
+
   // The engine has accepted the final input and is about to execute it.
   on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (e.tool !== 'Bash') return next(e)
@@ -311,11 +436,14 @@ export const register: Register = on => {
     const expected = expectedTotal(earlier, found.key)
     const duration = expectedDuration(earlier, found)
     const who = await sourceOf($, e.agentId, found.dir).catch(() => ({ agentLabel: 'Claude' }))
+    const statBefore = found.path ? await $.fs.stat(found.path).catch(() => undefined) : undefined
+    const logAtStart = found.path && statBefore?.kind === 'file' ? await logStart($, found.path, statBefore, found.isAppend) : undefined
     const framework = parseLog('', found.segment)
     await upsert(
       $,
       newRun(id, shorten(e.description ?? e.command), start, {
         ...who,
+        sessionId: await $.session.id().catch(() => undefined),
         command: e.command,
         commandKey: found.key,
         framework: framework.framework,
@@ -326,7 +454,7 @@ export const register: Register = on => {
         ...(found.bufferedBy ? { bufferedBy: found.bufferedBy } : {}),
         isLive: true,
         ...(e.run_in_background ? { isBackground: true } : {}),
-        ...(found.path ? { path: found.path } : {}),
+        ...(found.path ? { path: found.path, logAtStart, isAppend: found.isAppend } : {}),
         ...(found.logUnavailable ? { logUnavailable: true } : {}),
       }),
     )
@@ -353,24 +481,18 @@ export const register: Register = on => {
     for (const full of new Set([found.path, result.rawOutputPath, result.persistedOutputPath])) {
       if (!full) continue
       const stat = await $.fs.stat(full).catch(() => undefined)
-      const text = stat?.kind === 'file' && stat.size > 0 ? await readLog($, full, stat.size).catch(() => '') : ''
-      if (text.trim()) {
-        const fromFile = parseLog(text, found.segment)
-        if (hasTestOutput(fromFile)) {
-          if (!fromFile.isTruncated) { parsed = fromFile; break }
-          if (!hasTestOutput(parsed)) parsed = fromFile
-          continue
-        }
+      const offset = full === found.path && stat ? await logOffset($, full, stat, { logAtStart, isAppend: found.isAppend }) : 0
+      const capture = stat?.kind === 'file' && stat.size > offset
+        ? await scanLog($, full, stat.size, offset, found.segment).catch(() => undefined) : undefined
+      if (capture && hasTestOutput(capture.parsed)) {
+        if (!capture.parsed.isTruncated) { parsed = capture.parsed; break }
+        if (!hasTestOutput(parsed)) parsed = capture.parsed
+        continue
       }
       if (full === found.path) failedLog = true
     }
     await patch($, id, r => (found.path || failedLog) && !hasTestOutput(parsed) ? finishMissing(r, end) : ({
-      ...absorb(r, parsed, end, r.size, end),
-      isLive: false,
-      isDone: true,
-      endedAt: end,
-      isInterrupted: result.interrupted === true || parsed.isInterrupted,
-      isFailed: parsed.isFailed || result.interrupted === true,
+      ...settle(absorb(r, parsed, end, r.size, end), parsed, end, false, result.interrupted),
       ...(failedLog ? { logUnavailable: true } : {}),
     }))
     return ran
@@ -395,7 +517,7 @@ export const register: Register = on => {
       const cwd = await $.session.cwd().catch(() => '/')
       const path = arg.startsWith('/') ? arg : `${cwd}/${arg}`
       const now = await $.clock.now()
-      await upsert($, newRun(`file:${path}`, basename(path), now, { path, agentLabel: 'You' }))
+      await upsert($, newRun(`file:${path}`, basename(path), now, { path, agentLabel: 'You', sessionId: await $.session.id().catch(() => undefined) }))
       await update($, active, () => `file:${path}`)
       await openPane($)
       return { text: `Following ${path}.` }
@@ -427,6 +549,7 @@ export const register: Register = on => {
     const { fraction, isEstimate } = progressOf(r, now)
     const left = remainingOf(r, now)
     const notice = outputNotice(r, now)
+    const state = !r.isDone && !done ? runCountHeading(r, now) : st.word === 'Fixed' ? st.word : ''
     const timing = r.isDone
       ? `ended ${ago(now - (r.endedAt ?? r.checkedAt))}`
       : [stopwatch(now - r.startedAt), left === undefined ? '' : `~${span(left)} left`].filter(Boolean).join(' · ')
@@ -440,19 +563,17 @@ export const register: Register = on => {
       <Box flexDirection="column" gap="xs" paddingX="sm">
         <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="wrap">
           <Text weight="semibold" color={st.color}>
-            {`${st.glyph} ${r.frameworkLabel}${st.word === 'Fixed' ? ' · Fixed' : ''}${!r.isDone && fraction !== undefined ? ` ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%` : ''}`}
+            {`${st.glyph} ${r.frameworkLabel}${state ? ` · ${state}` : ''}${!r.isDone && fraction !== undefined ? ` ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%` : ''}`}
           </Text>
           <Text dimColor>{shorten(r.label, 40)}</Text>
-          <Text color="success" tabular>
-            {`✓ ${fmt(r.counts.passed)}`}
-          </Text>
-          <Text color={bad ? 'error' : 'subtle'} tabular>
-            {`✕ ${fmt(bad)}`}
-          </Text>
+          {(r.isDone || done > 0) && (
+            <>
+              <Text color="success" tabular>{`✓ ${fmt(r.counts.passed)}`}</Text>
+              <Text color={bad ? 'error' : 'subtle'} tabular>{`✕ ${fmt(bad)}`}</Text>
+              <Text dimColor tabular>{`↷ ${fmt(r.counts.skipped)}`}</Text>
+            </>
+          )}
           {r.fixedCount && <Text color="success" tabular>{`${fmt(r.fixedCount)} fixed`}</Text>}
-          <Text dimColor tabular>
-            {`↷ ${fmt(r.counts.skipped)}`}
-          </Text>
           <Text dimColor tabular>
             {timing}
           </Text>
@@ -473,7 +594,7 @@ export const register: Register = on => {
           <Progress
             label={`${r.frameworkLabel} run`}
             {...(fraction === undefined ? {} : { value: fraction, max: 1 })}
-            valueText={fraction === undefined ? notice ?? `${fmt(done)} tests so far` : `${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`}
+            valueText={fraction === undefined ? notice ?? runCountHeading(r, now) : `${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`}
             color={bad ? 'error' : 'suggestion'}
           />
         )}
@@ -492,14 +613,23 @@ export const register: Register = on => {
       .catch(() => undefined))
     // The terminal draws no Svg (its table may still name one): it gets glyphs and character bars.
     const isTerminal = e.surface === 'terminal'
-    const Svg = !isTerminal && 'Svg' in ui ? ui.Svg : undefined
+    const editor = e.surface === 'vscode'
+    const compactHost = editor || isTerminal
+    const narrow = compactHost && e.props.bodyColumns < 80
+    const frame = editor ? 'single' : 'round'
+    const Svg = !compactHost && 'Svg' in ui ? ui.Svg : undefined
     const session = await read($, runs)
-    const stored = await read($, history)
+    const completed = await read($, history)
+    const stored = [...completed, ...(await read($, peers)).filter(r => !completed.some(old => old.id === r.id))]
     const fixed = fixedFailureKeys([...session, ...stored])
+    const recurring = recurringKeys([...session, ...stored])
+    await read($, archiveRevision)
+    const archive = archiveFrom(await $.store.get(ARCHIVE_STORE_KEY).catch(() => undefined))
+    const assigned = archive.assigned
     const f = await read($, filter)
     const chosen = await read($, active)
     const ticked = await read($, clock)
-    const now = Math.max(ticked, ...session.map(r => r.checkedAt), 0)
+    const now = Math.max(ticked, ...session.map(r => r.checkedAt), ...stored.map(r => r.checkedAt), 0)
 
     const picture = (source: string, alt: string, size?: number) =>
       Svg && (size ? <Svg source={source} alt={alt} width={size} height={size} /> : <Svg source={source} alt={alt} />)
@@ -529,7 +659,7 @@ export const register: Register = on => {
     // each other, and shrink with the pane past that: a fixed least width
     // pushed their right border out of sight in a narrow pane.
     const card = (key: string, children: RenderChildren, grow = 1) => (
-      <Box key={key} flexDirection="column" gap="sm" borderStyle="round" borderColor="subtle" padding="md" flexGrow={grow} flexShrink={1} minWidth={0}>
+      <Box key={key} flexDirection="column" gap="sm" borderStyle={frame} borderColor="subtle" padding={compactHost ? "sm" : "md"} flexGrow={grow} flexShrink={1} minWidth={0}>
         {children}
       </Box>
     )
@@ -603,7 +733,14 @@ export const register: Register = on => {
           {rows.map(x => {
             const isFixed = fixed.has(archiveKey(x))
             const isOn = picked.has(x.key)
-            const about = [x.failure.where, scope !== 'run' ? `${x.run.agentLabel ?? 'Claude'} · ${shorten(x.run.label, 48)}` : '']
+            const destination = assigned.get(archiveKey(x))
+            const retry = !isFixed && [...session, ...stored].some(r => !r.isDone && r.startedAt > x.run.startedAt &&
+              (destination ? r.sessionId === destination : r.commandKey && r.commandKey === x.run.commandKey))
+            const about = [
+              !isFixed && destination ? 'Assigned · ' + destination : '',
+              retry ? 'Rerun in progress' : '',
+              recurring.has(archiveKey(x)) ? 'Recurring' : '',
+              x.failure.where, scope !== 'run' ? `${x.run.agentLabel ?? 'Claude'} · ${shorten(x.run.label, 48)}` : '']
               .filter(Boolean)
               .join(' · ')
             return (
@@ -675,14 +812,16 @@ export const register: Register = on => {
       const speed = r.isDone ? undefined : throughput(r.samples)
       const progress = progressOf(r, now)
       const notice = outputNotice(r, now)
+      const heading = runCountHeading(r, now)
+      const countsPending = !r.isDone && !done
       const fill = r.isDone && !r.outputMissing ? 1 : progress.fraction
       const percent = fill === undefined ? '' : `${progress.isEstimate ? '~' : ''}${Math.floor(fill * 100)}%`
-      const center = percent || (r.outputMissing || (notice && !done) ? '–' : fmt(done))
+      const center = percent || (r.outputMissing || countsPending ? '–' : fmt(done))
       const ringCaption = progress.isEstimate ? 'estimated' : r.total ? `${fmt(done)} of ${fmt(r.total)}` : 'tests so far'
       const detail = [
         notice,
         fixedSummary(r),
-        r.isDone ? (r.summary ?? describe(r.counts)) : left !== undefined ? `about ${span(left)} left` : 'running',
+        r.isDone ? (r.summary ?? describe(r.counts)) : left !== undefined ? `about ${span(left)} left` : '',
         speed !== undefined && speed > 0 ? `${speed >= 10 ? Math.round(speed) : speed.toFixed(1)} tests/s` : '',
       ]
         .filter(Boolean)
@@ -690,7 +829,7 @@ export const register: Register = on => {
       const chart = rates(r.samples).slice(-60)
       const tile = (label: string, n: number, color: Color, kind: IconKind, isShown = true) =>
         isShown && (
-          <Box key={`tile-${label}`} flexDirection="column" borderStyle="round" borderColor={n > 0 ? color : 'inactive'} paddingX="sm" flexGrow={1} minWidth={0}>
+          <Box key={`tile-${label}`} flexDirection="column" borderStyle={frame} borderColor={n > 0 ? color : 'inactive'} paddingX="sm" flexGrow={1} minWidth={0}>
             <Box flexDirection="row" gap="xs" alignItems="center">
               {outcomeIcon(kind, label, 14, n === 0)}
               <Text size="caption" dimColor>
@@ -751,33 +890,33 @@ export const register: Register = on => {
                   ...(r.total === undefined || progress.isEstimate ? {} : { total: r.total }),
                   ...(fill === undefined ? {} : { fraction: fill }),
                 }),
-                `${center}: ${describe(r.counts)}`,
+                countsPending ? heading : `${center}: ${describe(r.counts)}`,
               )}
               <Box flexDirection="column" gap="xs" flexGrow={1} minWidth={0}>
                 <Text size="title" weight="bold" tabular>
-                  {r.outputMissing ? 'Counts unavailable' : notice && !done ? 'Waiting for counts' : r.total ? `${fmt(done)} / ${fmt(r.total)}` : `${fmt(done)} tests`}
+                  {heading}
                 </Text>
                 <Text dimColor>{detail}</Text>
                 <Progress
                   label={`${r.frameworkLabel} run`}
                   {...(fill === undefined ? {} : { value: fill, max: 1 })}
-                  valueText={percent || notice || `${fmt(done)} so far`}
+                  valueText={percent || notice || heading}
                   color={bad ? 'error' : r.isDone ? 'success' : 'suggestion'}
                 />
               </Box>
             </Box>
           ) : (
             <Box flexDirection="column">
-              <Text color={st.color}>{`${bar(r.counts, fill ?? (done ? 1 : 0))} ${percent}`}</Text>
+              <Text color={st.color}>{countsPending && !percent ? heading : `${bar(r.counts, fill ?? (done ? 1 : 0))} ${percent}`}</Text>
               <Text dimColor>{detail}</Text>
             </Box>
           )}
 
           <Box flexDirection="row" gap="sm" flexWrap="wrap">
-            {tile('Passed', r.counts.passed, 'success', 'passed')}
-            {tile('Failed', r.counts.failed, 'error', 'failed')}
+            {tile('Passed', r.counts.passed, 'success', 'passed', !countsPending)}
+            {tile('Failed', r.counts.failed, 'error', 'failed', !countsPending)}
             {tile('Errors', r.counts.errored, 'warning', 'errored', r.counts.errored > 0)}
-            {tile('Skipped', r.counts.skipped, 'subtle', 'skipped')}
+            {tile('Skipped', r.counts.skipped, 'subtle', 'skipped', !countsPending)}
             {r.suites &&
               tile(
                 r.framework === 'go' ? 'Packages' : r.framework === 'maven' ? 'Classes' : 'Files',
@@ -814,20 +953,25 @@ export const register: Register = on => {
     }
 
     // -------------------------------------------------------------- overview
-    const pool = inWindow(session, stored, f, now)
+    const all = inWindow(session, stored, f, now)
+    const dimensions = ['project', 'worktree', 'branch', 'sessionId'] as const
+    const pool = all.filter(r => dimensions.every(k => !f[k] || f[k] === r[k]))
+    const mode = (await $.store.get(NOTICE_KEY).catch(() => undefined) as Notice | undefined) ?? 'long'
+    const owner = await $.session.id().catch(() => '')
     const words = WINDOW_WORDS[f.window]
     const shown = pool.filter(r => matches(r, f, now))
     const forAgent = pool.filter(r => !f.agent || (r.agentLabel ?? 'Claude') === f.agent)
-    const finished = forAgent.filter(r => r.isDone && !r.outputMissing)
-    const missing = forAgent.filter(r => r.outputMissing).length
+    const finished = forAgent.filter(r => r.isDone && !r.isInterrupted && statusOf(r, now).key !== 'missing')
+    const missing = forAgent.filter(r => r.isInterrupted || statusOf(r, now).key === 'missing').length
     const failedRuns = finished.filter(r => r.isFailed).length
     const runningRuns = forAgent.filter(r => !r.isDone).length
     const tests = forAgent.reduce((n, r) => n + sum(r.counts), 0)
     const averageMs = finished.length ? finished.reduce((n, r) => n + durationOf(r, now), 0) / finished.length : 0
     const byStatus = (status: Filter['status']) => forAgent.filter(r => matches(r, { ...f, status }, now)).length
-    const archived = await readArchive($)
+    const archived = archive.failures
     const hidden = new Set([...archived, ...fixed])
-    const broken = failingNow(pool, hidden).filter(({ run }) => !f.agent || (run.agentLabel ?? 'Claude') === f.agent)
+    const visible = new Set(forAgent.map(r => r.id))
+    const broken = failingNow(all, hidden).filter(({ run }) => visible.has(run.id))
     const archivedFailures = forAgent.filter(r => r.isDone).flatMap(failingOf).filter(item => hidden.has(archiveKey(item)))
     const isArchiveExpanded = await read($, archiveExpanded)
 
@@ -858,12 +1002,13 @@ export const register: Register = on => {
         ? [fixedSummary(live), liveNotice ?? live.summary ?? describe(live.counts), live.duration ?? span(durationOf(live, now))].filter(Boolean).join(' · ')
         : [
             liveNotice,
+            `${stopwatch(durationOf(live, now))} elapsed`,
             liveProgress?.fraction === undefined ? '' : `${liveProgress.isEstimate ? '~' : ''}${Math.floor(liveProgress.fraction * 100)}%`,
             liveLeft === undefined ? '' : `about ${span(liveLeft)} left`,
             liveSpeed !== undefined && liveSpeed > 0 ? `${liveSpeed >= 10 ? Math.round(liveSpeed) : liveSpeed.toFixed(1)} tests/s` : '',
           ]
             .filter(Boolean)
-            .join(' · ') || `running for ${span(durationOf(live, now))}`
+            .join(' · ')
       : ''
 
     const bars = [...forAgent]
@@ -884,16 +1029,16 @@ export const register: Register = on => {
       const bad = r.counts.failed + r.counts.errored
       const progress = progressOf(r, now)
       const pct = !r.isDone && progress.fraction !== undefined ? ` · ${progress.isEstimate ? '~' : ''}${Math.floor(progress.fraction * 100)}%` : ''
-      const tags = [r.isBackground ? 'background' : '', UI_RUNNERS.has(r.framework) ? 'UI' : ''].filter(Boolean)
+      const tags = [r.sessionId ? (r.sessionId === owner ? 'This session' : r.sessionId.slice(0, 8)) : '', r.isBackground ? 'background' : '', UI_RUNNERS.has(r.framework) ? 'UI' : ''].filter(Boolean)
       const where = r.project ? (r.branch ? `${r.project} · ${r.branch}` : r.project) : ''
       const border: Color = st.key === 'failed' || st.key === 'interrupted' ? 'error' : st.key === 'running' ? 'suggestion' : 'subtle'
       const failures = failingOf(r).filter(item => !fixed.has(archiveKey(item)))
       return (
-        <Box key={`row-${r.id}`} flexDirection="column" gap="xs" paddingX="sm" paddingY="xs" borderStyle="round" borderColor={border} minWidth={0}>
+        <Box key={`row-${r.id}`} flexDirection="column" gap="xs" paddingX="sm" paddingY="xs" borderStyle={frame} borderColor={border} minWidth={0}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm" flexWrap="wrap">
             <Box flexDirection="row" gap="sm" alignItems="center" flexShrink={1}>
               {picture(languageBadge(r.framework, r.language), r.frameworkLabel, 22)}
-              <Button key={`open-${r.id}`} plain label={shorten(r.label, 64)} onPress={() => open(r.id)} />
+              <Button key={`open-${r.id}`} plain label={shorten(r.label, narrow ? Math.max(18, e.props.bodyColumns - 16) : 64)} onPress={() => open(r.id)} />
             </Box>
             <Box flexDirection="row" gap="xs" alignItems="center">
               {pill(r)}
@@ -938,17 +1083,38 @@ export const register: Register = on => {
               {version && <Text size="footnote" dimColor>{version}</Text>}
             </Box>
             <Text size="footnote" dimColor>
-              {`${runningRuns ? `${runningRuns} running now · ` : ''}Every test command your agents run, as it runs`}
+              {`${runningRuns ? `${runningRuns} running now · ` : ''}${narrow ? 'Test runs' : 'Every test command your agents run, as it runs'}`}
             </Text>
           </Box>
           <Box flexDirection="row" gap="xs" flexWrap="wrap">
             {(['session', 'day', 'week'] as const).map(w => (
-              <Button key={`window-${w}`} variant={f.window === w ? 'primary' : 'secondary'} label={WINDOW_WORDS[w].button} onPress={() => setFilter({ window: w })} />
+              <Button key={`window-${w}`} variant={f.window === w ? 'primary' : 'secondary'} label={narrow ? ({ session: 'Session', day: '24h', week: '7d' })[w] : WINDOW_WORDS[w].button} onPress={() => setFilter({ window: w })} />
             ))}
           </Box>
         </Box>
 
-        <Box flexDirection="row" flexWrap="wrap" gap="md">
+        <Box flexDirection="row" flexWrap="wrap" gap="xs">
+          <Button key="health" label={f.health ? 'Hide health' : 'Test health'} onPress={() => setFilter({ health: !f.health })} />
+          <Button key="notifications" label={'Alerts · ' + mode} onPress={async () => {
+            await $.store.set(NOTICE_KEY, modes[(modes.indexOf(mode) + 1) % modes.length])
+            await update($, archiveRevision, x => x + 1)
+          }} />
+          {dimensions.map(k => {
+            const values = [...new Set(all.map(r => r[k]).filter(Boolean))]
+            const value = f[k]
+            const name = k === 'sessionId' ? 'session' : k
+            const label = value === owner ? 'This session' : value && k === 'sessionId' ? value.slice(0, 8) : value
+            return values.length > 1 || value ? (
+              <Button key={'scope-' + k} label={name + ' · ' + (label || 'all')}
+                onPress={() => setFilter({ [k]: values[values.indexOf(value) + 1] ?? '' })} />
+            ) : null
+          })}
+        </Box>
+        {f.health && <Box flexDirection="column" gap="xs">
+          {caption('Test health')}
+          {insights(forAgent).map((line, i) => <Text key={'health-' + i}>{line}</Text>)}
+        </Box>}
+        <Box flexDirection={narrow ? "column" : "row"} flexWrap="wrap" gap="md">
           {card(
             'card-runs',
             <Box flexDirection="row" gap="md" alignItems="center" flexWrap="wrap">
@@ -1023,13 +1189,13 @@ export const register: Register = on => {
                   </Box>
                   <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap">
                     <Text size="title" weight="bold" tabular>
-                      {live.outputMissing ? 'Counts unavailable' : liveNotice && !liveDone ? 'Waiting for counts' : live.total ? `${fmt(liveDone)} / ${fmt(live.total)}` : `${fmt(liveDone)} tests`}
+                      {runCountHeading(live, now)}
                     </Text>
                     <Text size="footnote" dimColor>
                       {liveDetail}
                     </Text>
                   </Box>
-                  <Box flexDirection="row" gap="md" alignItems="center" flexWrap="wrap">
+                  {(live.isDone || liveDone > 0) && <Box flexDirection="row" gap="md" alignItems="center" flexWrap="wrap">
                     {(
                       [
                         ['passed', live.counts.passed, COLORS.passed, 'success'],
@@ -1044,7 +1210,7 @@ export const register: Register = on => {
                         </Text>
                       </Box>
                     ))}
-                  </Box>
+                  </Box>}
                   {Svg ? (
                     livePoints.length >= 2 ? (
                       <Svg
@@ -1059,11 +1225,12 @@ export const register: Register = on => {
                   ) : (
                     livePoints.length >= 2 && <Text color="success">{blocks(livePoints.map(x => x.passed))}</Text>
                   )}
-                  {runningList.length > 1 && (
-                    <Text size="footnote" dimColor>
-                      {`${runningList.length - 1} more running: open one from the list below`}
+                  {runningList.slice(1).map(other => (
+                    <Text key={other.id} size="footnote">
+                      {[other.branch ?? other.project, shorten(other.label, 42), runCountHeading(other, now),
+                        outputNotice(other, now), stopwatch(durationOf(other, now))].filter(Boolean).join(' · ')}
                     </Text>
-                  )}
+                  ))}
                 </Box>
               )}
             </Box>,
@@ -1072,19 +1239,19 @@ export const register: Register = on => {
         </Box>
 
         {broken.length > 0 && (
-          <Box flexDirection="column" gap="sm" borderStyle="round" borderColor="error" padding="md" minWidth={0}>
+          <Box flexDirection="column" gap="sm" borderStyle={frame} borderColor="error" padding={compactHost ? "sm" : "md"} minWidth={0}>
             {failureList(broken, 'now', 'Failing now')}
           </Box>
         )}
 
         {archivedFailures.length > 0 && (
-          <Box flexDirection="column" gap="sm" borderStyle="round" borderColor="subtle" padding="sm" minWidth={0}>
+          <Box flexDirection="column" gap="sm" borderStyle={frame} borderColor="subtle" padding="sm" minWidth={0}>
             <Button key="archive-toggle" label={isArchiveExpanded ? 'Hide archived failures' : `Archived failures (${fmt(archivedFailures.length)})`} onPress={() => update($, archiveExpanded, open => !open)} />
             {isArchiveExpanded && failureList(archivedFailures, 'archive', 'Archived failures')}
           </Box>
         )}
 
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" borderStyle="round" borderColor="subtle" padding="sm" minWidth={0}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" borderStyle={frame} borderColor="subtle" padding="sm" minWidth={0}>
           <Box flexDirection="row" gap="xs" flexWrap="wrap">
             {(['all', 'running', 'failed', 'passed'] as const).map(s => (
               <Button
@@ -1110,7 +1277,7 @@ export const register: Register = on => {
         </Box>
 
         {Svg && (
-          <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" padding="sm" minWidth={0}>
+          <Box flexDirection="column" gap="xs" borderStyle={frame} borderColor="subtle" padding="sm" minWidth={0}>
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
               {caption('Each run, oldest first')}
               <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap">
@@ -1136,7 +1303,7 @@ export const register: Register = on => {
         )}
 
         <Box flexDirection="column" gap="sm">
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" backgroundColor={isTerminal ? undefined : 'subtle'} paddingX="sm" paddingY="xs">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm" backgroundColor={compactHost ? undefined : 'subtle'} paddingX="sm" paddingY="xs">
             <Box flexDirection="row" gap="xs" alignItems="center">
               {picture(metaIcon('calendar', 14), 'span', 14)}
               <Text weight="semibold">{`${words.title}: ${fmt(shown.length)} ${shown.length === 1 ? 'run' : 'runs'}`}</Text>

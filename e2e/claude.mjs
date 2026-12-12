@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -118,7 +119,7 @@ async function fixture(directory) {
   ])
 }
 
-test('Claude Code archives a verified fix in its worktree and tracks concurrent Bash tasks', { timeout: 55_000 }, async t => {
+test('Claude Code records worktree fixes, concurrent Bash tasks, and confirmed session handoffs', { timeout: 55_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'test-monitor-claude-e2e-'))
   let provider
   try {
@@ -146,20 +147,23 @@ test('Claude Code archives a verified fix in its worktree and tracks concurrent 
       NO_COLOR: '1',
       NO_PROXY: '127.0.0.1,localhost',
     })
-    await exec('claude', [
+    const runClaude = (session, prompt) => exec('claude', [
       '--plugin-dir', plugin, '--setting-sources', 'user', '--strict-mcp-config',
       '--tools', 'Bash', '--allowedTools', 'Bash', '--model', 'haiku',
-      '-p', 'Run the scripted fixture commands.',
+      '--session-id', session, '-p', prompt,
     ], { cwd, env, timeout: 45_000 }).catch(error => {
       const detail = (error.stderr || error.stdout || error.message).trim().slice(-2000)
       throw new Error(`Claude Code exited with ${error.signal ?? error.code}: ${detail}`)
     })
+    const sourceSession = randomUUID()
+    await runClaude(sourceSession, 'Run the scripted fixture commands.')
     assert.deepEqual([...provider.requested], steps.map(step => step.id))
 
     const store = join(config, 'plugins', 'store')
     const stores = (await readdir(store)).filter(name => /^test-monitor_.*\.json$/.test(name))
     assert.equal(stores.length, 1, 'expected a plugin store for the isolated session')
-    const recorded = JSON.parse(await readFile(join(store, stores[0]), 'utf8'))
+    const storeFile = join(store, stores[0])
+    const recorded = JSON.parse(await readFile(storeFile, 'utf8'))
     const getRun = id => recorded[`run:toolu_monitor_e2e_${id}`]
     assert.match(JSON.stringify(provider.results.get(toolId(steps[0]))), /a matching line/)
     assert.equal(getRun('quoted'), undefined, 'the quoted pipe created a fake test run')
@@ -194,6 +198,17 @@ test('Claude Code archives a verified fix in its worktree and tracks concurrent 
       Number(await readFile(join(cwd, name), 'utf8')),
     ))
     assert.ok(Math.max(aStart, bStart) < Math.min(aEnd, bEnd), 'the two real test processes did not overlap')
+
+    // The UI hook test prepares the draft. Seed that saved handoff for a real destination session.
+    const reference = 'local-handoff'
+    const failures = fixed.fixedFailures
+    const archive = { failures: [], handoffs: { [reference]: { source: sourceSession, failures } } }
+    await writeFile(storeFile, JSON.stringify({ ...recorded, 'archived-failures': archive }))
+    const destination = randomUUID()
+    await runClaude(destination, `Fix the reported failure.\n\nTest Monitor handoff: ${reference}`)
+    const handedOff = JSON.parse(await readFile(storeFile, 'utf8'))
+    assert.equal(handedOff['archived-failures'].assigned[failures[0]], destination)
+    assert.deepEqual(handedOff['archived-failures'].failures, failures, 'the destination session did not finish the archive handoff')
   } catch (error) {
     for (const [id, content] of provider?.results ?? []) {
       t.diagnostic(`${id}: ${JSON.stringify(content)?.slice(0, 1300)}`)

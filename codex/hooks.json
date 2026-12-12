@@ -12,6 +12,11 @@
         "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook", "timeout": 10 }]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook" }]
+      }
+    ],
     "Interrupt": [
       {
         "hooks": [{ "type": "command", "command": "node --disable-warning=ExperimentalWarning \"${PLUGIN_ROOT}/codex/main.ts\" hook" }]

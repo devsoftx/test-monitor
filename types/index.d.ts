@@ -32,6 +32,11 @@ export type Run = {
   command?: string
   /** The file followed; absent for a command whose output arrived whole. */
   path?: string
+  isAppend?: boolean
+  logAtStart?: { size: number; mtimeMs: number; version?: number; boundary?: string }
+  /** The command ended without a complete runner result. */
+  incomplete?: boolean
+  activity?: string
   /** The engine's own capture for a background Bash task. */
   backgroundOutputPath?: string
   backgroundTaskId?: string
@@ -49,6 +54,7 @@ export type Run = {
   agentLabel?: string
   agentType?: string
   agentId?: string
+  sessionId?: string
   /** The repository it ran in (the main checkout's name for a worktree), and where. */
   project?: string
   branch?: string
@@ -104,12 +110,18 @@ export type Filter = {
   window: 'session' | 'day' | 'week'
   /** An agent's label, or empty for every agent. */
   agent: string
+  worktree?: string
+  sessionId?: string
+  project?: string
+  branch?: string
+  health?: boolean
 }
 
 declare module 'claude-code' {
   interface PluginState {
     'test-monitor': {
       runs: Shaped<Run[]>
+      peers: Shaped<Run[]>
       /** The run whose detail is open; empty for the overview. */
       active: Shaped<string>
       now: Shaped<number>

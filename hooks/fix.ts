@@ -103,6 +103,22 @@ export function failingNow(runs: readonly Run[], archived?: ReadonlySet<string>)
   return [...currentFailures(runs, archived).values()].flat()
 }
 
+/** Mark a new occurrence only when a previous occurrence was actually fixed. */
+export function recurringKeys(runs: readonly Run[]): Set<string> {
+  const known = new Map<string, string[]>()
+  const repaired = new Set<string>()
+  const repeated = new Set<string>()
+  for (const run of [...runs].sort((a, b) => a.startedAt - b.startedAt)) {
+    for (const key of run.fixedFailures ?? []) for (const name of known.get(key) ?? []) repaired.add(name)
+    for (const item of failingOf(run)) {
+      const names = testIdentities(run, item.failure.name)
+      if (names.some(name => repaired.has(name))) repeated.add(archiveKey(item))
+      known.set(archiveKey(item), names)
+    }
+  }
+  return repeated
+}
+
 /** The currently failing tests this completed run verified as passing. */
 export function verifiedFixes(run: Run, earlier: readonly Run[]): { count: number; keys: string[] } {
   const directory = directoryOf(run)
@@ -157,14 +173,15 @@ function lines(items: readonly Failing[]): string {
 }
 
 /** The prompt that asks for a session of its own to fix the selected tests. */
-export function newSessionPrompt(items: readonly Failing[]): string {
+export function newSessionPrompt(items: readonly Failing[], handoff?: string): string {
   const n = items.length
   return (
     `Start a new session to fix ${n === 1 ? 'this failing test' : `these ${n} failing tests`}. ` +
     'Give it a brief of its own, with the tests and the commands below.\n\n' +
     `${lines(items)}\n\n` +
     'In that session: find the cause of each failure, fix it, then rerun these tests and the suite around them ' +
-    'until they pass with nothing else broken. Done when they pass; report what was wrong.'
+    'until they pass with nothing else broken. Done when they pass; report what was wrong.' +
+    (handoff ? `\n\nKeep this reference line verbatim in the new session’s first prompt so Test Monitor can archive the handoff.\nTest Monitor handoff: ${handoff}` : '')
   )
 }
 
