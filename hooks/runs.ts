@@ -4,9 +4,11 @@ import type { Filter, Run } from '../types'
 import { COLORS, eta, span } from './charts'
 import { findTestCommand, suiteKey } from './command'
 import type { TestCommand } from './command'
+import { scanLog } from './stream'
+import type { Streams } from './stream'
 import { stopwatch } from './format'
 import type { IconKind } from './icons'
-import { describe, fmt, parseLog, sum, testName } from './parse'
+import { describe, fmt, sum, testName } from './parse'
 import type { Parsed } from './parse'
 
 export const TICK_MS = 2000
@@ -16,9 +18,6 @@ const MAX_SAMPLES = 240
 // test by then, it is over: a background command sends no word when it ends.
 export const QUIET_MS = 120_000
 export const MISSING_LOG_MS = 5 * 60_000
-// fs.read takes 4 MiB at most; a longer log is read as its first and last halves.
-const WHOLE = 4 * 1024 * 1024
-const HALF = 2 * 1024 * 1024
 // Claude can leave the task's terminal marker in the capture without a notification.
 const KILLED_TASK = /(?:^|\n)\[killed\]\s*$/
 const TASK_TAIL_BYTES = 32
@@ -61,7 +60,7 @@ export function absorb(run: Run, p: Parsed, now: number, size: number, outputAt:
     lastOutputAt: outputAt,
     checkedAt: now,
   }
-  for (const key of ['total', 'fraction', 'suites', 'current', 'summary', 'duration', 'exitCode', 'passes', 'isTruncated'] as const) {
+  for (const key of ['activity', 'total', 'fraction', 'suites', 'current', 'summary', 'duration', 'exitCode', 'passes', 'isTruncated'] as const) {
     if (p[key] === undefined) delete next[key]
     else Object.assign(next, { [key]: p[key] })
   }
@@ -95,15 +94,58 @@ export function thin<T>(samples: T[], max = MAX_SAMPLES): T[] {
   return [...samples.slice(0, half).filter((_, i) => i % 2 === 0), ...samples.slice(half)]
 }
 
-export async function readLog(
-  $: { fs: { read(path: string, range: { offset: number; length: number }): Promise<string> } },
-  path: string,
-  size: number,
-): Promise<string> {
-  if (size <= WHOLE) return $.fs.read(path, { offset: 0, length: Math.max(size, 1) })
-  const head = await $.fs.read(path, { offset: 0, length: HALF })
-  const tail = await $.fs.read(path, { offset: size - HALF, length: HALF })
-  return `${head}\n${tail.slice(tail.indexOf('\n') + 1)}`
+/** A quiet file needs fewer stats. Completion events always bypass this timer. */
+export function pollDue(run: Run, now: number): boolean {
+  return now - run.lastOutputAt < 30_000 || now - run.checkedAt >= 8000
+}
+
+/** Poll independent logs with a bounded number of outstanding file reads. */
+export async function pollRuns<T, R>(runs: T[], check: (run: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  let index = 0
+  await Promise.all(Array.from({ length: Math.min(4, runs.length) }, async () => {
+    while (index < runs.length) {
+      const i = index++
+      results[i] = await check(runs[i]!)
+    }
+  }))
+  return results
+}
+
+/** A shell exit alone cannot certify that the runner finished. */
+export function settle(run: Run, parsed: Parsed, now: number, failed = false, interrupted = false): Run {
+  const isInterrupted = interrupted || run.isInterrupted
+  const isFailed = failed || parsed.isFailed || !!parsed.failures.length || !!parsed.suites?.failed
+  const incomplete = !!parsed.isTruncated || !!parsed.partial || !sum(parsed.counts) ||
+    (!parsed.isDone && parsed.fraction !== 1) || (failed && !parsed.isFailed)
+  return {
+    ...run, isLive: false, isDone: true, endedAt: now, checkedAt: now, isInterrupted, isFailed, incomplete,
+    ...(incomplete && !isFailed && !isInterrupted ? { summary: 'Incomplete test results' } : {}),
+  }
+}
+
+type LogStat = { size: number; mtimeMs: number; version?: number }
+
+/** Claude exposes versions but no inode. Check the old tail before skipping an append prefix. */
+export async function logStart($: EngineInterface, path: string, stat: LogStat, append?: boolean) {
+  const { size, mtimeMs, version } = stat
+  const length = Math.min(size, 128)
+  const boundary = append && length ? await $.fs.read(path, { offset: size - length, length }).catch(() => undefined) : undefined
+  return { size, mtimeMs, version, boundary }
+}
+
+export async function logOffset($: EngineInterface, path: string, stat: LogStat, run: Pick<Run, 'logAtStart' | 'isAppend'>): Promise<number> {
+  const start = run.logAtStart
+  if (!start || stat.size < start.size) return 0
+  if (stat.size === start.size && stat.mtimeMs === start.mtimeMs && stat.version === start.version) return stat.size
+  if (!run.isAppend) return 0
+  if (start.boundary !== undefined) {
+    const length = Math.min(start.size, 128)
+    const boundary = await $.fs.read(path, { offset: start.size - length, length }).catch(() => undefined)
+    if (boundary === undefined) return stat.size
+    if (boundary !== start.boundary) return 0
+  }
+  return start.size
 }
 
 export function hasTestOutput(parsed: Parsed): boolean {
@@ -131,11 +173,11 @@ export function missingLogExpired(run: Run, now: number): boolean {
 }
 
 /** Reads a followed log again if it changed, or takes a final reading when the task ends. */
-export async function follow($: EngineInterface, run: Run, now: number, taskEnded = false, taskInterrupted = false): Promise<Run> {
+export async function follow($: EngineInterface, run: Run, now: number, taskEnded = false, taskInterrupted = false, taskFailed = false, streams?: Streams): Promise<Run> {
   const unavailable = async (): Promise<Run> => {
     const fallback = run.backgroundOutputPath
     if (fallback && fallback !== run.path) {
-      const result = await follow($, { ...run, path: fallback, logUnavailable: true }, now, true, taskInterrupted)
+      const result = await follow($, { ...run, path: fallback, logAtStart: undefined, logUnavailable: true }, now, true, taskInterrupted, taskFailed)
       if (!result.outputMissing) return result
     }
     return taskInterrupted ? finishTask(run, now, true) : finishMissing(run, now)
@@ -144,9 +186,11 @@ export async function follow($: EngineInterface, run: Run, now: number, taskEnde
   if (!run.path || !stat || stat.kind !== 'file' || stat.size === 0) {
     return taskEnded || missingLogExpired(run, now) ? unavailable() : { ...run, checkedAt: now }
   }
-  const isRestart = stat.size < run.size
+  const offset = await logOffset($, run.path, stat, run)
+  if (offset === stat.size) return taskEnded || missingLogExpired(run, now) ? unavailable() : { ...run, checkedAt: now }
+  const isRestart = stat.size < run.size && !run.isLive && !run.isBackground
   const isTaskCapture = run.path === run.backgroundOutputPath
-  if (!taskEnded && !isRestart && stat.size === run.size) {
+  if (!taskEnded && !isRestart && stat.size === run.size && stat.mtimeMs === run.lastOutputAt) {
     // A capture already seen by an earlier mod version can still contain the marker.
     if (isTaskCapture && (stat.size <= TASK_TAIL_BYTES || hasQuietLog(run, now))) {
       const length = Math.min(stat.size, TASK_TAIL_BYTES)
@@ -154,28 +198,36 @@ export async function follow($: EngineInterface, run: Run, now: number, taskEnde
       if (KILLED_TASK.test(tail)) return finishTask(run, now, true)
     }
     if (!sum(run.counts) && !run.failures.length && !run.summary && missingLogExpired(run, now)) return unavailable()
-    const isQuietEnd = !run.isLive && now - run.lastOutputAt > QUIET_MS && (run.fraction ?? 0) >= 1
+    // A task with an id can still fail after printing a passing summary.
+    if (run.backgroundTaskId && missingLogExpired(run, now)) {
+      return { ...finishTask(run, now, false), incomplete: true, summary: 'No task completion received' }
+    }
+    const isQuietEnd = !run.backgroundTaskId && !run.isLive && now - run.lastOutputAt > QUIET_MS && (run.fraction ?? 0) >= 1
     if (isQuietEnd) return { ...run, isDone: true, endedAt: now, checkedAt: now }
     return sampled({ ...run, checkedAt: now }, now)
   }
   const base = isRestart
     ? newRun(run.id, run.label, now, { ...source(run), command: run.command, path: run.path, isLive: run.isLive })
     : run
-  const text = await readLog($, run.path, stat.size).catch(() => '')
-  const parsed = parseLog(text, run.command, run.framework)
-  const killed = isTaskCapture && KILLED_TASK.test(text)
-  if (!hasTestOutput(parsed) && (killed || taskEnded || parsed.isDone || missingLogExpired(run, now))) {
+  const capture = await scanLog($, run.path, stat.size, offset, run.command, run.framework, streams, run.id).catch(() => undefined)
+  if (!capture) return taskEnded || missingLogExpired(run, now) ? unavailable() : { ...run, checkedAt: now }
+  const { parsed, tail } = capture
+  const killed = isTaskCapture && KILLED_TASK.test(tail)
+  const managed = run.isLive || !!run.backgroundTaskId
+  if (!hasTestOutput(parsed) && (killed || taskEnded || (!managed && parsed.isDone) || missingLogExpired(run, now))) {
     return killed || parsed.isInterrupted ? finishTask(base, now, true) : unavailable()
   }
-  if (!text.trim()) return { ...run, checkedAt: now }
   const next = absorb(base, parsed, now, stat.size, stat.mtimeMs)
-  return killed || taskEnded ? finishTask(next, now, killed || taskInterrupted) : next
+  if (killed || taskEnded) return settle(next, parsed, now, taskFailed, killed || taskInterrupted)
+  // Keep observing a managed command until its owner reports the outcome.
+  if (managed) return { ...next, isDone: false, endedAt: undefined, incomplete: parsed.partial }
+  return parsed.isDone ? settle(next, parsed, now) : next
 }
 
 /** Who ran a run and where: kept when its log starts over. */
 export function source(r: Run): Partial<Run> {
   const out: Partial<Run> = {}
-  for (const key of ['agentLabel', 'agentType', 'agentId', 'project', 'branch', 'cwd', 'worktree', 'isBackground', 'backgroundTaskId', 'backgroundOutputPath', 'logUnavailable', 'commandKey', 'expectedTotal', 'expectedDurationMs', 'bufferedBy'] as const) {
+  for (const key of ['agentLabel', 'agentType', 'agentId', 'sessionId', 'project', 'branch', 'cwd', 'worktree', 'isBackground', 'backgroundTaskId', 'backgroundOutputPath', 'logUnavailable', 'commandKey', 'expectedTotal', 'expectedDurationMs', 'bufferedBy'] as const) {
     if (r[key] !== undefined) Object.assign(out, { [key]: r[key] })
   }
   return out
@@ -187,6 +239,7 @@ export function headline(r: Run): string {
   const parts = [r.frameworkLabel]
   if (r.fraction !== undefined && !r.isDone) parts.push(`${Math.floor(r.fraction * 100)}%`)
   const bad = r.counts.failed + r.counts.errored
+  if (r.isDone && (r.isInterrupted || r.incomplete || !sum(r.counts))) return `${r.frameworkLabel} · ${statusOf(r, r.checkedAt).word}`
   if (r.isDone) parts.push(bad ? `✕ ${fmt(bad)} failed` : `✓ ${fmt(r.counts.passed)} passed`)
   else if (bad) parts.push(`${fmt(bad)} failed`)
   return parts.join(' · ')
@@ -221,6 +274,9 @@ export function statusOf(r: Run, now: number): Status {
   if (r.isDone && r.isTruncated && !r.isFailed) {
     return { word: 'Output truncated', key: 'missing', color: 'warning', hex: COLORS.errored, glyph: '◌', icon: 'quiet' }
   }
+  if (r.isDone && !r.isFailed && (r.incomplete || !sum(r.counts))) {
+    return { word: 'Incomplete', key: 'missing', color: 'warning', hex: COLORS.errored, glyph: '◌', icon: 'quiet' }
+  }
   if (!r.isDone) {
     if (hasQuietLog(r, now)) {
       const word = sum(r.counts) ? 'No new output' : 'No output yet'
@@ -235,7 +291,7 @@ export function statusOf(r: Run, now: number): Status {
 
 /** What a finished run keeps across sessions: no samples, the first failures. */
 export function compactRun(r: Run, earlier: readonly Run[] = []): Run {
-  const { passes, ...run } = r
+  const { passes, logAtStart, ...run } = r
   const names: string[] = []
   if (passes?.length && isWhole(run)) {
     // The store is limited to 4 MiB. Keep names that can clear a known failure first.
@@ -319,12 +375,27 @@ function hasQuietLog(r: Run, now: number): boolean {
   return Boolean(r.path && !r.isLive && now - r.lastOutputAt > QUIET_MS)
 }
 
+export function runCountHeading(r: Run, now: number): string {
+  const done = sum(r.counts)
+  if (r.outputMissing || (r.isDone && r.isTruncated && !done)) return 'Counts unavailable'
+  if (!r.isDone && !done) {
+    if (r.path && !r.isLive && (!r.isBackground || hasQuietLog(r, now))) return 'Watching test log'
+    return 'Test command running'
+  }
+  return r.total ? `${fmt(done)} / ${fmt(r.total)}` : `${fmt(done)} tests`
+}
+
 export function outputNotice(r: Run, now: number): string | undefined {
   if (r.isTruncated) return 'Output truncated by RTK · Counts may be incomplete'
   if (r.logUnavailable && !r.outputMissing) return 'Redirected log could not be found'
   if (r.isDone) return undefined
   if (r.bufferedBy) return `Output held by ${r.bufferedBy} · Counts arrive when the command ends`
   if (hasQuietLog(r, now)) return sum(r.counts) ? 'No new output' : 'No output yet'
+  if (r.activity) return r.activity
+  if (!sum(r.counts)) {
+    if (r.path) return 'Counts update as the test log grows'
+    if (r.isLive) return 'Counts appear when the command finishes'
+  }
 }
 
 export function remainingOf(r: Run, now: number): number | undefined {
@@ -354,8 +425,9 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
   if (!r.isDone) {
     const { fraction, isEstimate } = progressOf(r, now)
     const notice = outputNotice(r, now)
+    if (!done) parts.push(runCountHeading(r, now))
     if (fraction !== undefined) parts.push(`${meter(fraction)} ${isEstimate ? '~' : ''}${Math.floor(fraction * 100)}%`)
-    else if (!notice) parts.push(`${fmt(done)} tests`)
+    else if (done && !notice) parts.push(`${fmt(done)} tests`)
     if (notice) parts.push(notice)
     if (bad) parts.push(`✕ ${fmt(bad)}`)
     parts.push(`⏱ ${stopwatch(now - r.startedAt)}`)
@@ -370,6 +442,8 @@ export function statusLine(list: readonly Run[], now: number): string | undefine
   } else if (r.isTruncated) {
     parts.push('Output truncated by RTK')
     if (bad) parts.push(`✕ ${fmt(bad)}`)
+  } else if (r.incomplete || !done) {
+    parts.push(r.isFailed ? 'Failed · Incomplete test results' : 'Incomplete test results')
   } else {
     const fixed = fixedSummary(r)
     if (fixed) parts.push(fixed)
@@ -392,23 +466,27 @@ export function expectedTotal(runs: readonly Run[], key: string): number | undef
 }
 
 export function isWhole(run: Run): boolean {
-  return run.isDone && !run.outputMissing && !run.isTruncated && !run.isInterrupted &&
+  return run.isDone && !run.incomplete && !run.outputMissing && !run.isTruncated && !run.isInterrupted &&
     (run.exitCode ?? 0) >= 0 && (run.exitCode ?? 0) <= 128 &&
-    typeof run.isFailed === 'boolean' && sum(run.counts) > 0
+    (run.fraction === undefined || run.fraction >= 1) && typeof run.isFailed === 'boolean' && sum(run.counts) > 0
+}
+
+export function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  return (sorted[Math.floor(sorted.length / 2)]! + sorted[Math.floor((sorted.length - 1) / 2)]!) / 2
 }
 
 export function expectedDuration(runs: readonly Run[], command: TestCommand): number | undefined {
   const suite = suiteKey(command)
-  const candidates = runs.filter(r => isWhole(r) && r.endedAt !== undefined && r.endedAt > r.startedAt)
+  const candidates = [...new Map(runs.map(r => [r.id, r])).values()].filter(r => isWhole(r) && r.endedAt !== undefined && r.endedAt > r.startedAt)
     .sort((a, b) => b.startedAt - a.startedAt)
-  const last = candidates.find(r => r.commandKey === command.key) ?? (suite
-    ? candidates.find(r => {
-        if (!r.cwd) return false
-        const prefix = `${r.cwd}|`
-        const segment = r.commandKey?.startsWith(prefix) ? r.commandKey.slice(prefix.length)
-          : r.command ? findTestCommand(r.command, r.cwd)?.segment : undefined
-        return segment && suiteKey({ dir: r.cwd, segment }) === suite
-      })
-    : undefined)
-  return last?.endedAt === undefined ? undefined : last.endedAt - last.startedAt
+  const exact = candidates.filter(r => r.commandKey === command.key)
+  const matches = exact.length ? exact : candidates.filter(r => {
+    if (!suite || !r.cwd) return false
+    const prefix = `${r.cwd}|`
+    const segment = r.commandKey?.startsWith(prefix) ? r.commandKey.slice(prefix.length)
+      : r.command ? findTestCommand(r.command, r.cwd)?.segment : undefined
+    return segment && suiteKey({ dir: r.cwd, segment }) === suite
+  })
+  return matches.length ? median(matches.slice(0, 5).map(r => r.endedAt! - r.startedAt)) : undefined
 }

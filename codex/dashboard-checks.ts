@@ -86,6 +86,13 @@ test('dashboard serves the UI and validates log and fix requests', async t => {
   const all = await (await post('/api/fix', { id: 'failed', selected: [] })).json()
   assert.equal(all.url, null)
   assert.match(all.prompt, /test_reads/)
+  const handoff = await (await post('/api/fix', { id: 'failed', selected: ['test_writes'], action: 'new' })).json()
+  assert.match(handoff.prompt, /Test Monitor handoff:/)
+  for (const action of ['archive', 'restore']) {
+    assert.equal((await post('/api/fix', { id: 'failed', selected: ['test_writes'], action })).status, 200)
+    const { runs } = await (await get('/api/runs', { headers })).json()
+    assert.equal(runs.find((r: CodexRun) => r.id === 'failed').failures[0].state, action === 'archive' ? 'Archived' : 'Failing now')
+  }
   const log = t.mock.method(console, 'error', () => undefined)
   const malformed = await get('/api/fix', { method: 'POST', headers, body: '{' })
   assert.equal(malformed.status, 500)
@@ -145,6 +152,9 @@ test('the CLI lists, follows and serves a log using its public commands', async 
     assert.equal(run.samples, undefined)
   }
 
+  const terminal = call('status')
+  assert.equal(terminal.status, 0)
+  assert.match(terminal.stdout, /2 passed/)
   const plain = spawn(process.execPath, [...args, 'serve'], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] })
   const plainExit = once(plain, 'exit')
   try {
@@ -197,13 +207,14 @@ test('the web dashboard renders runs, filters, fix prompts and log following', a
   const clipboard: string[] = []
   const startedAt = 1_000_000
   const base = { workspace: '/repo', counts: { passed: 0, failed: 0, errored: 0, skipped: 0 }, count: 0, elapsed: '00:01', startedAt, failures: [] }
-  const failure = { name: 'test_read', where: 'read.py:1', message: 'Expected value' }
+  const failure = { state: 'Failing now', name: 'test_read', where: 'read.py:1', message: 'Expected value' }
   const failed = { ...base, id: 'failed', label: 'pytest failure', command: 'pytest', outcome: 'failed', count: 1,
     counts: { ...base.counts, errored: 1 }, failures: [failure], outputNotice: 'Partial log' }
   const fixed = { ...base, id: 'fixed', label: 'pytest rerun', outcome: 'passed', count: 2, fixedCount: 1,
     counts: { ...base.counts, passed: 1, skipped: 1 }, chart: 'data:image/svg+xml,test', project: 'Other', workspace: '/other', branch: 'main' }
   const live = { ...base, id: 'live', label: 'pytest live', outcome: 'running', fraction: 0.4, isEstimate: true, hasLog: true }
-  let list = [live, fixed, failed]
+  const building = { ...live, id: 'build', label: 'other session', outputNotice: 'Building', fraction: 0.1 }
+  let list = [live, fixed, failed, building]
   let error: string | undefined
   let routeError: string | undefined
   let fixUrl: string | null = null
@@ -221,10 +232,18 @@ test('the web dashboard renders runs, filters, fix prompts and log following', a
   assert.match(get('runs').textContent!, /Fixed/)
   assert.equal(get('live-command').querySelector('progress')?.value, 0.4)
   assert.match(get('live-command').textContent!, /~40%/)
+  assert.match(get('runs').textContent!, /Building/)
+  get('runs').querySelector<HTMLButtonElement>('[data-run-id="build"]')!.click()
+  assert.match(get('live-command').textContent!, /other session/)
+  assert.equal(get('live-command').querySelector('progress')?.value, 0.1)
   const select = (input: HTMLSelectElement, value: string) => {
     input.value = value
     input.dispatchEvent(new window.Event('change'))
   }
+  select(get('theme') as HTMLSelectElement, 'dark')
+  assert.equal(window.document.documentElement.dataset.theme, 'dark')
+  select(get('alerts') as HTMLSelectElement, 'failed')
+  assert.equal(window.localStorage.getItem('test-monitor-alerts'), 'failed')
   const failureRow = get('runs').querySelector<HTMLButtonElement>('[data-run-id="failed"]')!
   failureRow.focus()
   failureRow.click()
@@ -233,6 +252,9 @@ test('the web dashboard renders runs, filters, fix prompts and log following', a
   assert.match(get('runs').textContent!, /OtherFixed/)
   assert.equal(get('live-chart').querySelectorAll('.legend li').length, 3)
   select(workspace, '')
+  select(get('failure-state') as HTMLSelectElement, 'Failing now')
+  assert.match(get('runs').textContent!, /pytest failure/)
+  select(get('failure-state') as HTMLSelectElement, '')
   select(status, 'failed')
   assert.match(get('detail').textContent!, /Partial log/)
   assert.match(get('detail').textContent!, /Expected value/)
@@ -253,6 +275,10 @@ test('the web dashboard renders runs, filters, fix prompts and log following', a
   ;(get('detail').querySelector('[data-action="copy"]') as HTMLButtonElement).click()
   await setImmediate()
   assert.equal(get('status').textContent, error)
+  error = undefined
+  ;(get('detail').querySelector('[data-action="archive"]') as HTMLButtonElement).click()
+  await setImmediate()
+  error = 'Could not generate prompt'
   select(status, 'interrupted')
   assert.match(get('runs').textContent!, /No runs match/)
 

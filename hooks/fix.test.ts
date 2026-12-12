@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Run } from '../types'
 import { findTestCommand } from './command'
-import { archiveKey, countFixedTests, failingNow, failingOf, fixedFailureKeys, newSessionPrompt, verifiedFixes } from './fix'
+import { archiveKey, countFixedTests, failingNow, failingOf, fixedFailureKeys, newSessionPrompt, recurringKeys, verifiedFixes } from './fix'
 import { parseLog } from './parse'
 import { absorb, newRun } from './runs'
 
@@ -135,6 +135,8 @@ test('skipped, reduced, truncated and interrupted results never imply a fix', as
     expect(failingNow([first, rerun])).toEqual(failingOf(first))
   }
   const rerun = finished(command, passed, 20)
+  expect(countFixedTests({ ...rerun, incomplete: true }, [first])).toBe(0)
+  expect(failingNow([first, { ...rerun, incomplete: true }])).toHaveLength(1)
   expect(countFixedTests({ ...rerun, isInterrupted: true }, [first])).toBe(0)
   expect(countFixedTests({ ...rerun, isTruncated: true }, [first])).toBe(0)
 })
@@ -146,4 +148,13 @@ test('a multi-test fix prompt includes each source without inventing missing met
   expect(prompt).toContain('these 2 failing tests')
   expect(prompt).toContain('Vitest in repo, run by Reviewer')
   expect(prompt).toContain('check network (network.test.ts:8): timed out')
+})
+
+test('recurrence follows a confirmed fix in the same checkout', async () => {
+  const first = initial()
+  const pass = finished(command, passed, 2)
+  pass.fixedFailures = verifiedFixes(pass, [first]).keys
+  const later = finished(command, failed, 3)
+  const other = finished(command, failed, 4, '/else')
+  expect([...recurringKeys([later, pass, first, other])]).toEqual([archiveKey(failingOf(later)[0]!)])
 })

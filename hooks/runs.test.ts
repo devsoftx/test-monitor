@@ -2,9 +2,10 @@ import { expect, test } from 'claude-code/testing'
 
 import type { Run } from '../types'
 import { findTestCommand } from './command'
+import { scanLog } from './stream'
 import { parseLog } from './parse'
 import { absorb, compactRun, expectedDuration, expectedTotal, failureReport, follow, headline, inWindow, isRun, matches,
-  MISSING_LOG_MS, newRun, outputNotice, progressOf, QUIET_MS, readLog, remainingOf, statusLine, statusOf } from './runs'
+  MISSING_LOG_MS, logStart, logOffset, pollRuns, newRun, outputNotice, progressOf, QUIET_MS, remainingOf, runCountHeading, statusLine, statusOf } from './runs'
 import type { EngineInterface } from 'claude-code'
 
 const NOW = 10_000_000
@@ -67,6 +68,18 @@ test('nothing to say clears the line', async () => {
   expect(statusLine([], NOW)).toBe(undefined)
 })
 
+test('pending counts describe a running command or the log being watched', async () => {
+  const foreground = run({ isLive: true })
+  expect(runCountHeading(foreground, NOW)).toBe('Test command running')
+  expect(statusLine([foreground], NOW)).toBe('pytest · Test command running · Counts appear when the command finishes · ⏱ 10:31')
+
+  const quiet = run({ path: '/tmp/test.log', isBackground: true })
+  expect(runCountHeading(quiet, NOW)).toBe('Watching test log')
+  expect(statusLine([quiet], NOW)).toContain('Watching test log · No output yet')
+  expect(outputNotice({ ...quiet, lastOutputAt: NOW }, NOW)).toBe('Counts update as the test log grows')
+  expect(runCountHeading({ ...quiet, isDone: true, outputMissing: true }, NOW)).toBe('Counts unavailable')
+})
+
 test('a buffered run uses elapsed time and calls out the pipe before any counts arrive', async () => {
   const before = run({
     cwd: '/repo', command: '.venv/bin/python -m pytest -q -rfE -p no:cacheprovider tests',
@@ -126,7 +139,7 @@ test('a killed Claude capture settles a buffered run with no counts', async () =
     stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
     read: async () => text,
   } } as unknown as EngineInterface
-  const waiting = run({ path, backgroundOutputPath: path, isBackground: true, bufferedBy: '| tail -3' })
+  const waiting = run({ path, backgroundOutputPath: path, isBackground: true, lastOutputAt: NOW, bufferedBy: '| tail -3' })
   for (const size of [0, text.length]) {
     const ended = await follow(engine, { ...waiting, size }, NOW)
     expect(ended).toMatchObject({ isDone: true, isInterrupted: true, endedAt: NOW })
@@ -190,23 +203,28 @@ test('a run RTK cut short says so, and history keeps no passing names', async ()
   expect('passes' in compactRun(r)).toBe(false)
 })
 
-test('large captures retain the beginning and the complete lines at the end', async () => {
-  const half = 2 * 1024 * 1024
-  const size = 2 * half + 200
-  const ranges: { offset: number; length: number }[] = []
+test('large captures parse every block and only the new bytes of the next poll', async () => {
+  const block = 1024 * 1024
+  const ranges: number[] = []
+  const streams = new Map()
   const fs = { read: async (_path: string, range: { offset: number; length: number }) => {
-    ranges.push(range)
-    return range.offset === 0 ? 'first line' : 'partial line\nlast line'
+    ranges.push(range.offset)
+    if (range.offset === 0) return range.length === block ? '�' : 'collecting ...\n'
+    if (range.offset === block - 1) return 'test_math.py::test_'
+    if (range.offset === block * 2 - 1) return 'add PASSED [50%]\n'
+    return 'test_math.py::test_more PASSED [100%]\n2 passed in 0.1s'
   } }
-  expect(await readLog({ fs }, '/tmp/capture', size)).toBe('first line\nlast line')
-  expect(ranges).toEqual([{ offset: 0, length: half }, { offset: size - half, length: half }])
-  expect(await readLog({ fs }, '/tmp/empty', 0)).toBe('first line')
-  expect(ranges.at(-1)).toEqual({ offset: 0, length: 1 })
+  const size = block * 3 - 1
+  const early = await scanLog({ fs }, 'log', size, 0, 'pytest', undefined, streams)
+  expect(early?.parsed.counts.passed).toBe(1)
+  const final = await scanLog({ fs }, 'log', size + 60, 0, 'pytest', undefined, streams)
+  expect(final?.parsed.passes).toEqual(['test_math.py::test_add', 'test_math.py::test_more'])
+  expect(ranges).toEqual([0, 0, block - 1, block * 2 - 1, size])
 })
 
 test('a rotated log resets counters and a quiet complete run finishes', async () => {
   const text = 'test_host.py . [100%]\n'
-  let modified = NOW
+  const modified = NOW
   const engine = { fs: {
     stat: async () => ({ kind: 'file', size: text.length, mtimeMs: modified }),
     read: async () => text,
@@ -215,9 +233,9 @@ test('a rotated log resets counters and a quiet complete run finishes', async ()
   const fresh = await follow(engine, old, NOW)
   expect(fresh).toMatchObject({ startedAt: NOW, expectedTotal: 12, counts: { passed: 1 }, fraction: 1, isDone: false })
   expect((await follow(engine, fresh, NOW + 1000)).isDone).toBe(false)
-  modified = NOW + QUIET_MS + 1
-  const quiet = await follow(engine, fresh, modified)
-  expect(quiet).toMatchObject({ isDone: true, endedAt: modified })
+  const later = NOW + QUIET_MS + 1
+  const quiet = await follow(engine, fresh, later)
+  expect(quiet).toMatchObject({ isDone: true, endedAt: later })
 })
 
 test('run descriptions distinguish progress, completed counts and missing output', async () => {
@@ -225,7 +243,7 @@ test('run descriptions distinguish progress, completed counts and missing output
     failures: [{ name: 'test_read', where: 'read.py:10', message: 'Not readable' }, { name: 'test_write' }] })
   expect(headline(failed)).toBe('pytest · 43% · 1 failed')
   expect(headline({ ...failed, isDone: true })).toBe('pytest · ✕ 1 failed')
-  expect(headline(run({ isDone: true }))).toBe('pytest · ✓ 0 passed')
+  expect(headline(run({ isDone: true }))).toBe('pytest · Incomplete')
   expect(headline(run({ outputMissing: true }))).toBe('pytest · Output not found')
   expect(headline(run({ isTruncated: true }))).toBe('pytest · Output truncated by RTK')
   expect(failureReport(failed, 1)).toBe('- test_read (read.py:10): Not readable\n- and 1 more')
@@ -236,7 +254,7 @@ test('run descriptions distinguish progress, completed counts and missing output
 })
 
 test('history windows deduplicate session runs and filter by agent and outcome', async () => {
-  const recent = run({ id: 'recent', startedAt: NOW - 1000, isDone: true, agentLabel: 'Verifier' })
+  const recent = run({ id: 'recent', startedAt: NOW - 1000, isDone: true, agentLabel: 'Verifier', counts: { passed: 1, failed: 0, skipped: 0, errored: 0 } })
   const older = run({ id: 'older', startedAt: NOW - 2 * 86_400_000, isDone: true, isFailed: true })
   const f = { window: 'day', agent: '', status: 'all' } as const
   expect(isRun(recent)).toBe(true)
@@ -281,4 +299,93 @@ test('a temporarily unreadable log stays running and two runs show their combine
   const measured = run({ total: 5, counts: { passed: 3, failed: 0, skipped: 0, errored: 0 } })
   expect(progressOf(measured)).toEqual({ fraction: 0.6, isEstimate: false })
   expect(statusLine([measured, waiting], NOW)).toContain('+1 running')
+})
+
+test('a failed task with partial passing output cannot verify a fix or seed history', async () => {
+  const text = 'tests/test_math.py::test_add PASSED [ 10% ]'
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
+    read: async () => text,
+  } } as unknown as EngineInterface
+  const waiting = run({ commandKey: 'suite', path: '/tmp/bg', isBackground: true })
+  const failed = await follow(engine, waiting, NOW, true, false, true)
+  expect(statusOf(failed, NOW).word).toBe('Failed')
+  expect(expectedTotal([failed], 'suite')).toBe(undefined)
+  const partial = await follow(engine, waiting, NOW, true)
+  expect(statusLine([partial], NOW)).toContain('Incomplete')
+  expect(statusOf(partial, NOW).word).toBe('Incomplete')
+})
+
+test('appended output is isolated from previous summaries and reports observed phases', async () => {
+  const previous = '90 passed in 4.00s\n'
+  let text = previous
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
+    read: async (_: string, range: { offset: number; length: number }) => text.slice(range.offset, range.offset + range.length),
+  } } as unknown as EngineInterface
+  const waiting = run({ path: '/tmp/pytest', isLive: true, logAtStart: { size: text.length, mtimeMs: NOW }, isAppend: true })
+  expect((await follow(engine, waiting, NOW)).counts.passed).toBe(0)
+  text += 'Building assets\n'
+  const building = await follow(engine, waiting, NOW)
+  expect(outputNotice(building, NOW)).toContain('Building')
+  text += 'collecting ...\n'
+  expect(outputNotice(await follow(engine, building, NOW), NOW)).toContain('Discovering tests')
+  text += '2 passed in 0.12s\n'
+  const live = await follow(engine, waiting, NOW)
+  expect(live.isDone).toBe(false)
+  expect((await follow(engine, live, NOW, true)).counts.passed).toBe(2)
+})
+
+test('polling overlaps independent reads, bounds concurrency and preserves order', async () => {
+  let active = 0
+  let peak = 0
+  const ids = [1, 2, 3, 4, 5, 6]
+  const checked = await pollRuns(ids, async id => {
+    peak = Math.max(peak, ++active)
+    await Promise.resolve()
+    active--
+    return id
+  })
+  expect(peak).toBe(4)
+  expect(checked).toEqual(ids)
+})
+
+test('append checkpoints detect replacements and ignore unchanged logs', async () => {
+  let text = '1 passed in 0.1s'
+  const stat = { size: text.length, mtimeMs: NOW }
+  const engine = { fs: {
+    read: async (_: string, range: { length: number }) => text.slice(0, range.length),
+  } } as unknown as EngineInterface
+  const logAtStart = await logStart(engine, 'log', stat, true)
+  const observed = { logAtStart, isAppend: true }
+  expect(await logOffset(engine, 'log', stat, observed)).toBe(stat.size)
+  const changed = { size: 100, mtimeMs: NOW + 1 }
+  expect(await logOffset(engine, 'log', changed, observed)).toBe(stat.size)
+  text = '2 failed in 1.0s'
+  expect(await logOffset(engine, 'log', changed, observed)).toBe(0)
+  expect(await logOffset(engine, 'log', changed, { logAtStart })).toBe(0)
+})
+
+test('visible activity follows runner messages and a new collection supersedes the old summary', async () => {
+  expect(parseLog('Installing dependencies').activity).toBe('Installing dependencies')
+  expect(parseLog('Running 8 tests using 2 workers').activity).toBe('Running tests')
+  expect(parseLog('Generating coverage').activity).toBe('Generating reports')
+  const next = parseLog('1 passed in 0.3s\ncollecting ...', 'pytest')
+  expect(next.isDone).toBe(false)
+  expect(next.counts.passed).toBe(0)
+  expect(parseLog('test_a.py . [10%]\nexit=0', 'pytest').partial).toBe(true)
+})
+
+test('a managed task waits for completion even after a passing summary', async () => {
+  const text = '1 passed in 0.12s'
+  const engine = { fs: {
+    stat: async () => ({ kind: 'file', size: text.length, mtimeMs: NOW }),
+    read: async () => text,
+  } } as unknown as EngineInterface
+  const waiting = run({ startedAt: NOW, path: '/tmp/log', isBackground: true, backgroundTaskId: 'task' })
+  const live = await follow(engine, waiting, NOW)
+  expect((await follow(engine, live, NOW + QUIET_MS + 1)).isDone).toBe(false)
+  const failed = await follow(engine, live, NOW + QUIET_MS + 2, true, false, true)
+  expect(failed).toMatchObject({ isFailed: true, incomplete: true })
+  expect((await follow(engine, live, NOW + MISSING_LOG_MS)).incomplete).toBe(true)
 })
