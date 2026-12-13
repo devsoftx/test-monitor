@@ -615,7 +615,7 @@ export const register: Register = on => {
     const isTerminal = e.surface === 'terminal'
     const editor = e.surface === 'vscode'
     const compactHost = editor || isTerminal
-    const narrow = compactHost && e.props.bodyColumns < 80
+    const narrow = e.props.bodyColumns < 80
     const frame = editor ? 'single' : 'round'
     const Svg = !compactHost && 'Svg' in ui ? ui.Svg : undefined
     const session = await read($, runs)
@@ -696,9 +696,10 @@ export const register: Register = on => {
       const from = index * page.size
       const rows = items.slice(from, from + page.size)
       return (
-        <Box flexDirection="column" gap="xs">
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
-            <Box flexDirection="row" gap="xs" alignItems="center">
+        <Box flexDirection="column" gap="sm" minWidth={0}>
+          <Box key={`${scope}-header`} flexDirection={narrow ? 'column' : 'row'} justifyContent="space-between"
+            alignItems={narrow ? 'stretch' : 'center'} flexWrap="wrap" gap="sm" minWidth={0}>
+            <Box flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
               {!isArchive && outcomeIcon('failed', title, 15)}
               <Text weight="semibold" color={isArchive ? 'subtle' : 'error'}>
                 {`${title} · ${fmt(items.length)}`}
@@ -709,24 +710,23 @@ export const register: Register = on => {
                 </Text>
               )}
             </Box>
-            {actionable.length > 0 && <Box flexDirection="row" gap="xs" flexWrap="wrap">
+            {actionable.length > 0 && <Box key={`${scope}-actions`} flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap" minWidth={0} flexShrink={1}>
               <Button key={`${scope}-all`} label={isAll ? 'Select none' : 'Select all'} onPress={() => choose(keys, !isAll)} />
               {scope === 'now' && (
                 <Button key="now-archive" label={ticked.length ? `Archive ${fmt(ticked.length)}` : 'Archive all'} onPress={() => changeArchive($, target, true)} />
               )}
-              {isArchive ? (
+              {isArchive && (
                 <Button key="archive-restore" label={ticked.length ? `Restore ${fmt(ticked.length)}` : 'Restore all'} onPress={() => changeArchive($, target, false)} />
-              ) : (
-                <>
-                  <Button key={`${scope}-copy`} label="Copy" onPress={press => $.ui.copy({ text: copyText(target), surface: press.surface })} />
-                  <Button key={`${scope}-here`} label="Fix here" onPress={() => fixHere(target)} />
-                  <Button
-                    key={`${scope}-session`}
-                    variant="primary"
-                    label={ticked.length ? `Fix ${fmt(ticked.length)} in new session` : 'Fix all in new session'}
-                    onPress={() => fixInSession(target)}
-                  />
-                </>
+              )}
+              {!isArchive && <Button key={`${scope}-copy`} label="Copy" onPress={press => $.ui.copy({ text: copyText(target), surface: press.surface })} />}
+              {!isArchive && <Button key={`${scope}-here`} label="Fix here" onPress={() => fixHere(target)} />}
+              {!isArchive && (
+                <Button
+                  key={`${scope}-session`}
+                  variant="primary"
+                  label={ticked.length ? `Fix ${fmt(ticked.length)} in new session` : 'Fix all in new session'}
+                  onPress={() => fixInSession(target)}
+                />
               )}
             </Box>}
           </Box>
@@ -843,7 +843,7 @@ export const register: Register = on => {
         )
 
       return (
-        <Box flexDirection="column" gap="md" padding="sm">
+        <Box flexDirection="column" gap="md" padding="sm" minWidth={0} flexShrink={1}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center">
             <Button key="back" plain label="← All runs" onPress={() => open('')} />
             <Box flexDirection="row" alignItems="center" gap="sm">
@@ -1075,9 +1075,9 @@ export const register: Register = on => {
     }
 
     return (
-      <Box flexDirection="column" gap="md" padding="sm">
+      <Box flexDirection="column" gap="md" padding="sm" minWidth={0} flexShrink={1}>
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap="sm">
-          <Box flexDirection="column" flexShrink={1}>
+          <Box flexDirection="column" flexShrink={1} minWidth={0}>
             <Box flexDirection="row" alignItems="center" flexWrap="wrap" gap="xs">
               <Text size="title" weight="bold">{TITLE}</Text>
               {version && <Text size="footnote" dimColor>{version}</Text>}
@@ -1086,7 +1086,7 @@ export const register: Register = on => {
               {`${runningRuns ? `${runningRuns} running now · ` : ''}${narrow ? 'Test runs' : 'Every test command your agents run, as it runs'}`}
             </Text>
           </Box>
-          <Box flexDirection="row" gap="xs" flexWrap="wrap">
+          <Box flexDirection="row" gap="xs" flexWrap="wrap" minWidth={0} flexShrink={1}>
             {(['session', 'day', 'week'] as const).map(w => (
               <Button key={`window-${w}`} variant={f.window === w ? 'primary' : 'secondary'} label={narrow ? ({ session: 'Session', day: '24h', week: '7d' })[w] : WINDOW_WORDS[w].button} onPress={() => setFilter({ window: w })} />
             ))}
@@ -1105,7 +1105,7 @@ export const register: Register = on => {
             const name = k === 'sessionId' ? 'session' : k
             const label = value === owner ? 'This session' : value && k === 'sessionId' ? value.slice(0, 8) : value
             return values.length > 1 || value ? (
-              <Button key={'scope-' + k} label={name + ' · ' + (label || 'all')}
+              <Button key={'scope-' + k} label={name + ' · ' + shorten(label || 'all', Math.max(12, Math.min(48, e.props.bodyColumns - 20)))}
                 onPress={() => setFilter({ [k]: values[values.indexOf(value) + 1] ?? '' })} />
             ) : null
           })}
@@ -1114,7 +1114,7 @@ export const register: Register = on => {
           {caption('Test health')}
           {insights(forAgent).map((line, i) => <Text key={'health-' + i}>{line}</Text>)}
         </Box>}
-        <Box flexDirection={narrow ? "column" : "row"} flexWrap="wrap" gap="md">
+        <Box key="overview-cards" flexDirection={narrow ? 'column' : 'row'} flexWrap="wrap" gap="md" minWidth={0}>
           {card(
             'card-runs',
             <Box flexDirection="row" gap="md" alignItems="center" flexWrap="wrap">
