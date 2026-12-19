@@ -823,3 +823,18 @@ test('history eviction removes obsolete archives and expires abandoned fix draft
   await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
   expect(saved).toEqual([])
 })
+
+test('failure actions share one wrapping row and move below the title in a narrow pane', async ($, on) => {
+  engine(on, JEST_OUTPUT)
+  await $.tool.call({ tool: 'Bash', command: 'npx jest', tool_use_id: 'layout' })
+  for (const [surface, width] of [['desktop', 160], ['desktop', 42], ['terminal', 60], ['vscode', 52]] as const) {
+    const ui = await $.ui.mount({ ...pane(width), surface })
+    const header = await ui.find({ key: 'now-header' })
+    expect(header?.props.flexDirection).toBe(width < 80 ? 'column' : 'row')
+    const actions = await ui.find({ key: 'now-actions' })
+    expect(actions?.props).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap', minWidth: 0 })
+    expect(actions?.children.map(child => (child as { type: string }).type)).toEqual(Array(5).fill('Button'))
+    expect((await ui.find({ key: 'overview-cards' }))?.props.flexDirection).toBe(width < 80 ? 'column' : 'row')
+    await ui.unmount()
+  }
+})
